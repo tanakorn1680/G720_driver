@@ -9,18 +9,18 @@ Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not gu
 - `main` @ patches 0002 + 0003 is built: release `anbfd-run-8` (zip = importable driver). User downloaded, tested, and ran the full benchmark.
 - 0002: ANB swapchain picks a seekable dma-buf fd (fixes GTA V `vkCreateSwapchainKHR` -1000072003). 0003: two hot-path info logs -> debug. 0001 is already upstream.
 - **Performance: no measurable difference vs the normal driver.** Exact name/version of the "normal driver" is not recorded.
-- **Open: waiting for his device test of `anbfd-run-10`** (patch 0004: tiler heap renewal without CPU graphics drain; ported from `zenithblue-oss/panvk-kbase-android` csf-v11 102/104/107). Built in CI, not run on G720. Compare against run8; watch for GPU faults / device lost / memory growth. If bad, delete 0004 (run8 is the fallback).
+- **`anbfd-run-10` tested by the user: no measurable fps difference vs run8 (table below). Open: keep or delete 0004; GPU faults / memory growth not reported.** (patch 0004: tiler heap renewal without CPU graphics drain; ported from `zenithblue-oss/panvk-kbase-android` csf-v11 102/104/107). If bad, delete 0004 (run8 is the fallback).
 - Other leads in that repo if asked: 192/224/0103 heap follow-ups. Their 0117/0118 (Android present) do not apply: our tree has no `panvk_android_swapchain`.
 - Do not change code speculatively; act on a concrete symptom or an explicit request.
 
 ## Benchmarks (1662x768, 60 Hz, VSync off, one run each; avg/min/%>=30)
-| Pass | Normal, 12-12 21:54 (avg 38.4) | Run8, 12-13 00:18 (avg 38.5) |
-|---|---|---|
-| 1 | 44.4/9.3/98 | 43.3/6.9/98 |
-| 2 | 35.7/16.6/98 | 35.7/25.9/99 |
-| 3 | 35.5/24.5/91 | 34.9/19.5/88 |
-| 4 | 37.3/20.9/92 | 38.4/21.3/90 |
-| 5 | 39.0/18.4/92 | 40.3/19.4/95 |
+| Pass | Normal, 12-12 21:54 (avg 38.4) | Run8, 12-13 00:18 (avg 38.5) | Run10 (avg 38.2) |
+|---|---|---|---|
+| 1 | 44.4/9.3/98 | 43.3/6.9/98 | 42.3/9.3/97 |
+| 2 | 35.7/16.6/98 | 35.7/25.9/99 | 35.2/21.2/98 |
+| 3 | 35.5/24.5/91 | 34.9/19.5/88 | 35.2/23.3/88 |
+| 4 | 37.3/20.9/92 | 38.4/21.3/90 | 38.1/22.9/90 |
+| 5 | 39.0/18.4/92 | 40.3/19.4/95 | 40.3/18.3/95 |
 
 ## How to work
 - Add `patches/NNNN-*.patch` (paths relative to upstream root) on `main`. Push triggers `.github/workflows/build-panvk.yml` (about 6+ min), which applies them to `wonderkast02/panvk-g720-kbase-csf` @ `ca163891` and publishes a prerelease.
