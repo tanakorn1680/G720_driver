@@ -1,6 +1,13 @@
 # HANDOFF — PanVK G720: GTA V crashes at swapchain creation (Xiaomi 15T)
 
-Last updated: 2026-12-12 (evening, UTC+7). Read this file first; everything needed to continue is here.
+Last updated: 2026-12-13. Read this file first; §0b is newer than everything below it.
+
+## 0b. Update 2026-12-13: performance work
+- Goal now: make the driver better (user asked to actually develop, in Thai).
+- Builds #6/#7 succeeded (the CI failures described in §6/§9 are resolved). Previous session relayed user benchmarks: two drivers gave equal fps, 15-75 fps with VSync off, lows 9.3 / 7.2 in run 1. Which two drivers: not recorded.
+- Added `patches/0003`: per-submit and per-dma-buf-BO `mesa_logi` -> `mesa_logd` (release default level is INFO; `logger_android` writes logcat + stderr). Expected gain small; **not measured**.
+- Next candidate (unmeasured, riskier): `panvk_queue_submit_ioctl_kbase()` blocks the CPU in `vk_sync_wait_many` for imported sync_file (Android acquire) waits. Time it first; only if significant, move the wait to a KCPU fence-wait -> CQS signal that the GPU waits on.
+- Checked, no action: build already uses -O3 with NDEBUG (`buildtype=release`, `b_ndebug=if-release`).
 Repo: `tanakorn1680/G720_driver` · connector **A** · account **tanakorn1680** · user speaks **Thai** (reply in Thai).
 
 ## 0. TL;DR (ไทย)
