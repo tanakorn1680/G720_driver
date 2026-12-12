@@ -1,0 +1,443 @@
+panvk/kbase: renew the tiler heap without a graphics drain
+
+Ported from zenithblue-oss/panvk-kbase-android (abhay-byte), patches
+csf-v11/102, 104 and 107. Upstream Mesa license.
+
+- 102: no CPU wait for graphics idle at heap renewal.
+- 104: create the next heap context on a worker thread.
+- 107: keep up to three retired heaps in flight.
+
+Not verified on G720.
+---
+diff --git a/src/panfrost/vulkan/csf/panvk_queue.h b/src/panfrost/vulkan/csf/panvk_queue.h
+index 17528de0694..3637c937aa9 100644
+--- a/src/panfrost/vulkan/csf/panvk_queue.h
++++ b/src/panfrost/vulkan/csf/panvk_queue.h
+@@ -16,6 +16,7 @@
+ 
+ #include "panvk_device.h"
+ 
++#include "util/u_queue.h"
+ #include "vk_queue.h"
+ 
+ enum panvk_subqueue_id {
+@@ -97,6 +98,10 @@ struct panvk_subqueue {
+       uint32_t last_flush_id;
+       uint64_t last_stream_addr;
+ 
++      /* TILER_HEAP descriptor last stored into this subqueue's context by a
++       * ring entry (see kbase_renew_tiler_heap()). */
++      uint64_t heap_desc;
++
+       struct panvk_priv_mem init_cs;
+       uint64_t init_stream_addr;
+       uint32_t init_stream_size;
+@@ -138,17 +143,33 @@ struct panvk_gpu_queue {
+    } kbase_seqnos;
+    uint32_t kbase_tiler_submit_count;
+    uint64_t kbase_tiler_work_count;
+-   /* Tiler heap context retired by the last heap renewal.  The firmware CS
+-    * HEAP_SET registers keep pointing at the old context until each graphics
+-    * subqueue executes its next ring entry, so the context is only
+-    * destroyed once both graphics subqueues have provably re-armed HEAP_SET
+-    * (their emitted-job counts passed the values recorded at retirement and
+-    * the pre-renewal drain completed).  ctx == 0 means the slot is empty. */
++   /* Which of the PANVK_KBASE_HEAP_SLOTS TILER_HEAP descriptor slots the
++    * current heap uses. */
++   uint32_t kbase_heap_slot;
++   /* Tiler heap contexts retired by heap renewals, oldest first.  Ring
++    * entries emitted before a renewal keep using the retired heap (their
++    * HEAP_SET and TILER_HEAP descriptor slot), so it is only destroyed once
++    * both graphics subqueues have completed a ring entry emitted after the
++    * retirement.  Several can be in flight so renewal never has to wait for
++    * the GPU to catch up; each holds one descriptor slot. */
++#define PANVK_KBASE_HEAP_SLOTS 4
+    struct {
+       uint64_t ctx;
+       uint64_t vt_jobs;
+       uint64_t frag_jobs;
+-   } kbase_retired_heap;
++   } kbase_retired_heaps[PANVK_KBASE_HEAP_SLOTS - 1];
++   uint32_t kbase_retired_heap_count;
++   /* Heap context pre-created on a worker thread for the next renewal:
++    * KBASE_IOCTL_CS_TILER_HEAP_INIT commits and zeroes the initial chunks,
++    * which took ~7 ms per renewal on the submitting thread. */
++   struct {
++      struct util_queue thread;
++      struct util_queue_fence fence;
++      bool enabled;
++      bool pending;
++      uint64_t ctx;
++      uint64_t first_chunk;
++   } kbase_spare_heap;
+ #endif
+ 
+    struct {
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index 12d0473db62..27e5c3b254c 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -470,6 +470,19 @@ kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
+    return VK_SUCCESS;
+ }
+ 
++/* PANVK_KBASE_HEAP_SLOTS TILER_HEAP descriptors live at the start of
++ * tiler_heap.desc (the geometry buffer starts at +4096). */
++#define KBASE_HEAP_DESC_SLOT_STRIDE 64
++static_assert(PANVK_KBASE_HEAP_SLOTS * KBASE_HEAP_DESC_SLOT_STRIDE <= 4096,
++              "heap descriptor slots overlap the geometry buffer");
++
++static uint64_t
++kbase_heap_desc_addr(const struct panvk_gpu_queue *queue)
++{
++   return panvk_priv_mem_dev_addr(queue->tiler_heap.desc) +
++          queue->kbase_heap_slot * KBASE_HEAP_DESC_SLOT_STRIDE;
++}
++
+ static VkResult
+ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
+                         uint64_t stream_addr, uint32_t stream_size,
+@@ -604,6 +617,21 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
+    if (subqueue != PANVK_SUBQUEUE_COMPUTE) {
+       cs_move64_to(&b, addr64, queue->tiler_heap.context.dev_addr);
+       cs_heap_set(&b, addr64);
++
++      /* A renewal moves the heap to the other TILER_HEAP descriptor slot.
++       * Point the context at it from the ring, so entries emitted before
++       * the renewal keep the old descriptor and no drain is needed. */
++      uint64_t heap_desc = kbase_heap_desc_addr(queue);
++      if (subq->kbase.heap_desc != heap_desc) {
++         cs_move64_to(&b, addr64,
++                      panvk_priv_mem_dev_addr(subq->context) +
++                         offsetof(struct panvk_cs_subqueue_context,
++                                  render.tiler_heap));
++         cs_move64_to(&b, val64, heap_desc);
++         cs_store64(&b, val64, addr64, 0);
++         cs_wait_slot(&b, SB_ID(LS));
++         subq->kbase.heap_desc = heap_desc;
++      }
+    }
+ 
+    /* Diagnostic breadcrumbs are useful when investigating a hang, but each
+@@ -1692,6 +1720,9 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
+           * to the tiler descriptors. */
+          cs_ctx->render.geom_buf =
+             (cs_ctx->render.tiler_heap + 4096) | ((64 * 1024) >> 12);
++#ifdef HAVE_PAN_KMOD_KBASE
++         subq->kbase.heap_desc = cs_ctx->render.tiler_heap;
++#endif
+ 
+          /* Initialize the ringbuf */
+          cs_ctx->render.desc_ringbuf = (struct panvk_cs_desc_ringbuf){
+@@ -2027,6 +2058,78 @@ destroy_group(struct panvk_gpu_queue *queue)
+    assert(!ret);
+ }
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++static void
++kbase_spare_heap_job(void *job, void *gdata, int thread_index)
++{
++   struct panvk_gpu_queue *queue = job;
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   const struct panvk_physical_device *phys_dev =
++      to_panvk_physical_device(dev->vk.physical);
++
++   /* On failure ctx stays 0 and the renewal creates the heap itself. */
++   if (kbase_kmod_csf_tiler_heap_create(
++          dev->kmod.dev, queue->tiler_heap.chunk_size,
++          phys_dev->csf.tiler.initial_chunks,
++          MAX2(phys_dev->csf.tiler.max_chunks, 200), 65535, 0,
++          &queue->kbase_spare_heap.ctx, &queue->kbase_spare_heap.first_chunk))
++      queue->kbase_spare_heap.ctx = 0;
++}
++
++static void
++kbase_spare_heap_kick(struct panvk_gpu_queue *queue)
++{
++   if (!queue->kbase_spare_heap.enabled || queue->kbase_spare_heap.pending ||
++       queue->kbase_spare_heap.ctx)
++      return;
++
++   queue->kbase_spare_heap.pending = true;
++   util_queue_add_job(&queue->kbase_spare_heap.thread, queue,
++                      &queue->kbase_spare_heap.fence, kbase_spare_heap_job,
++                      NULL, 0);
++}
++
++/* Takes the pre-created heap context, if any (0 otherwise). */
++static uint64_t
++kbase_spare_heap_take(struct panvk_gpu_queue *queue, uint64_t *first_chunk)
++{
++   if (queue->kbase_spare_heap.pending) {
++      util_queue_fence_wait(&queue->kbase_spare_heap.fence);
++      queue->kbase_spare_heap.pending = false;
++   }
++
++   uint64_t ctx = queue->kbase_spare_heap.ctx;
++   *first_chunk = queue->kbase_spare_heap.first_chunk;
++   queue->kbase_spare_heap.ctx = 0;
++   return ctx;
++}
++
++static void
++kbase_spare_heap_init(struct panvk_gpu_queue *queue)
++{
++   util_queue_fence_init(&queue->kbase_spare_heap.fence);
++   queue->kbase_spare_heap.enabled =
++      util_queue_init(&queue->kbase_spare_heap.thread, "panvk_heap", 2, 1, 0,
++                      NULL);
++   kbase_spare_heap_kick(queue);
++}
++
++static void
++kbase_spare_heap_finish(struct panvk_gpu_queue *queue)
++{
++   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
++   uint64_t first_chunk;
++   uint64_t ctx = kbase_spare_heap_take(queue, &first_chunk);
++
++   if (queue->kbase_spare_heap.enabled)
++      util_queue_destroy(&queue->kbase_spare_heap.thread);
++   queue->kbase_spare_heap.enabled = false;
++   util_queue_fence_destroy(&queue->kbase_spare_heap.fence);
++   if (ctx)
++      kbase_kmod_csf_tiler_heap_destroy(dev->kmod.dev, ctx);
++}
++#endif
++
+ static VkResult
+ init_tiler(struct panvk_gpu_queue *queue)
+ {
+@@ -2136,6 +2239,7 @@ init_tiler(struct panvk_gpu_queue *queue)
+                 first_heap_chunk + tiler_heap->chunk_size,
+                 panvk_priv_mem_dev_addr(tiler_heap->desc) + 4096,
+                 panvk_priv_mem_dev_addr(tiler_heap->oom_fbd));
++      kbase_spare_heap_init(queue);
+    }
+ #endif
+ 
+@@ -2158,11 +2262,11 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
+       /* The queue groups are terminated by now, so the retired context (if
+        * any) is no longer firmware-visible and can be destroyed with the
+        * current one. */
+-      if (queue->kbase_retired_heap.ctx) {
++      kbase_spare_heap_finish(queue);
++      for (uint32_t i = 0; i < queue->kbase_retired_heap_count; i++)
+          kbase_kmod_csf_tiler_heap_destroy(dev->kmod.dev,
+-                                           queue->kbase_retired_heap.ctx);
+-         queue->kbase_retired_heap.ctx = 0;
+-      }
++                                           queue->kbase_retired_heaps[i].ctx);
++      queue->kbase_retired_heap_count = 0;
+       kbase_kmod_csf_tiler_heap_destroy(dev->kmod.dev,
+                                         tiler_heap->context.dev_addr);
+    } else
+@@ -2181,35 +2285,54 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
+ }
+ 
+ #ifdef HAVE_PAN_KMOD_KBASE
+-/* Destroy the heap context retired by the previous renewal, provided every
+- * graphics subqueue has executed a ring entry emitted after the retirement.
+- * Each ring entry re-issues HEAP_SET before its CALL, and the caller's
+- * pre-renewal drain guarantees those entries completed, so the firmware
+- * provably no longer holds a reference to the retired context.  Destroying
++/* Destroy the retired heap contexts, oldest first, whose graphics subqueues
++ * have completed a ring entry emitted after the retirement.
++ * Each ring entry re-issues HEAP_SET (and its TILER_HEAP descriptor slot)
++ * before its CALL and entries retire in order, so the firmware provably no
++ * longer holds a reference to the retired context.  Destroying
+  * it any earlier lets kbase free (and the custom-VA allocator reuse) its
+  * chunks while a CS HEAP_SET register can still point at them: the firmware
+  * then walks whatever now lives at the old chunk VAs as a chunk list and
+  * faults on a garbage pointer (observed as an exception 0xc0 CSG fatal at a
+  * wild sideband address during heavy allocation churn).  Returns false when
+- * the context must stay retired for now. */
++ * every retired slot is still in use. */
+ static bool
+ kbase_try_destroy_retired_heap(struct panvk_gpu_queue *queue)
+ {
+    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+ 
+-   if (!queue->kbase_retired_heap.ctx)
++   if (!queue->kbase_retired_heap_count)
+       return true;
+ 
+-   if (queue->subqueues[PANVK_SUBQUEUE_VERTEX_TILER].kbase.emitted_jobs <=
+-          queue->kbase_retired_heap.vt_jobs ||
+-       queue->subqueues[PANVK_SUBQUEUE_FRAGMENT].kbase.emitted_jobs <=
+-          queue->kbase_retired_heap.frag_jobs)
+-      return false;
++   /* The seqno cells are CPU-cached: drop stale lines before reading. */
++   kbase_cache_invalidate_range(
++      (const void *)kbase_subqueue_seqno_cell(queue, PANVK_SUBQUEUE_VERTEX_TILER),
++      kbase_seqno_stride());
++   kbase_cache_invalidate_range(
++      (const void *)kbase_subqueue_seqno_cell(queue, PANVK_SUBQUEUE_FRAGMENT),
++      kbase_seqno_stride());
++
++   const uint64_t vt_seqno =
++      kbase_subqueue_seqno_cell(queue, PANVK_SUBQUEUE_VERTEX_TILER)->seqno;
++   const uint64_t frag_seqno =
++      kbase_subqueue_seqno_cell(queue, PANVK_SUBQUEUE_FRAGMENT)->seqno;
++   uint32_t done = 0;
++
++   while (done < queue->kbase_retired_heap_count &&
++          vt_seqno > queue->kbase_retired_heaps[done].vt_jobs &&
++          frag_seqno > queue->kbase_retired_heaps[done].frag_jobs) {
++      kbase_kmod_csf_tiler_heap_destroy(dev->kmod.dev,
++                                        queue->kbase_retired_heaps[done].ctx);
++      done++;
++   }
+ 
+-   kbase_kmod_csf_tiler_heap_destroy(dev->kmod.dev,
+-                                     queue->kbase_retired_heap.ctx);
+-   queue->kbase_retired_heap.ctx = 0;
+-   return true;
++   queue->kbase_retired_heap_count -= done;
++   memmove(queue->kbase_retired_heaps, queue->kbase_retired_heaps + done,
++           queue->kbase_retired_heap_count *
++              sizeof(queue->kbase_retired_heaps[0]));
++
++   return queue->kbase_retired_heap_count <
++          ARRAY_SIZE(queue->kbase_retired_heaps);
+ }
+ 
+ static VkResult
+@@ -2222,35 +2345,43 @@ kbase_renew_tiler_heap(struct panvk_gpu_queue *queue)
+    const uint32_t max_chunks = MAX2(phys_dev->csf.tiler.max_chunks, 200);
+    uint64_t new_ctx, first_chunk;
+ 
+-   /* Hold at most one retired context: if the previous one is still
+-    * firmware-visible (no graphics ring entry ran since), skip this
+-    * renewal and retry on a later graphics submission. */
++   /* Hold at most PANVK_KBASE_HEAP_SLOTS - 1 retired contexts: if they are
++    * all still firmware-visible, skip this renewal (VK_INCOMPLETE) and retry
++    * on a later graphics submission.  The next descriptor slot belonged to
++    * the oldest heap, which is destroyed by now. */
+    if (!kbase_try_destroy_retired_heap(queue))
+-      return VK_SUCCESS;
++      return VK_INCOMPLETE;
+ 
+-   if (kbase_kmod_csf_tiler_heap_create(
++   new_ctx = kbase_spare_heap_take(queue, &first_chunk);
++   if (!new_ctx &&
++       kbase_kmod_csf_tiler_heap_create(
+           dev->kmod.dev, tiler_heap->chunk_size,
+           phys_dev->csf.tiler.initial_chunks, max_chunks, 65535, 0,
+           &new_ctx, &first_chunk)) {
+       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                           "Failed to renew the kbase tiler heap");
+    }
++   kbase_spare_heap_kick(queue);
+ 
+    uint64_t old_ctx = tiler_heap->context.dev_addr;
+    tiler_heap->context.dev_addr = new_ctx;
+ 
+-   panvk_priv_mem_write_desc(tiler_heap->desc, 0, TILER_HEAP, cfg) {
++   const uint32_t slot = (queue->kbase_heap_slot + 1) % PANVK_KBASE_HEAP_SLOTS;
++   const uint32_t slot_offset = slot * KBASE_HEAP_DESC_SLOT_STRIDE;
++   panvk_priv_mem_write_desc(tiler_heap->desc, slot_offset, TILER_HEAP, cfg) {
+       cfg.size = tiler_heap->chunk_size;
+       cfg.base = first_chunk;
+       cfg.bottom = cfg.base + 64;
+       cfg.top = cfg.base + cfg.size;
+    }
+-   kbase_clean_priv_mem(tiler_heap->desc, 0, pan_size(TILER_HEAP));
++   kbase_clean_priv_mem(tiler_heap->desc, slot_offset, pan_size(TILER_HEAP));
++   queue->kbase_heap_slot = slot;
+ 
+-   queue->kbase_retired_heap.ctx = old_ctx;
+-   queue->kbase_retired_heap.vt_jobs =
++   uint32_t r = queue->kbase_retired_heap_count++;
++   queue->kbase_retired_heaps[r].ctx = old_ctx;
++   queue->kbase_retired_heaps[r].vt_jobs =
+       queue->subqueues[PANVK_SUBQUEUE_VERTEX_TILER].kbase.emitted_jobs;
+-   queue->kbase_retired_heap.frag_jobs =
++   queue->kbase_retired_heaps[r].frag_jobs =
+       queue->subqueues[PANVK_SUBQUEUE_FRAGMENT].kbase.emitted_jobs;
+    return VK_SUCCESS;
+ }
+@@ -2723,29 +2854,6 @@ kbase_export_sync_targets(struct vk_device *vk_device, void *data,
+    return vk_errorf(vk_device,r,"kbase real sync_file export failed: %s",strerror(e));
+ }
+ 
+-static VkResult
+-kbase_wait_graphics_targets(
+-   struct panvk_gpu_queue *queue,
+-   const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
+-   uint64_t abs_timeout_ns)
+-{
+-   const uint32_t graphics_mask =
+-      BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER) |
+-      BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT);
+-
+-   u_foreach_bit(i, graphics_mask) {
+-      if (!targets[i])
+-         continue;
+-
+-      VkResult result = kbase_subqueue_wait_seqno(
+-         queue, i, targets[i], graphics_mask, false, abs_timeout_ns);
+-      if (result != VK_SUCCESS)
+-         return result;
+-   }
+-
+-   return VK_SUCCESS;
+-}
+-
+ /* SYNC-A3 test-only collector.
+  *
+  * Only payloads created by panvk_queue_submit_process_signals_kbase() are
+@@ -2920,21 +3028,42 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
+        (queue->kbase_tiler_submit_count >=
+            kbase_tiler_heap_renew_interval() ||
+         (renew_work && queue->kbase_tiler_work_count >= renew_work))) {
+-      /* Heap generations are referenced only by graphics streams.  Preserve
+-       * overlap with unrelated compute work instead of draining every
+-       * subqueue before replacing the tiler heap. */
+-      result = kbase_wait_graphics_targets(
+-         queue, submit->kbase_target_seqnos, UINT64_MAX);
+-      if (result != VK_SUCCESS)
+-         return result;
+-
++      /* No graphics drain: in-flight entries keep the retired heap and its
++       * descriptor slot (see kbase_subqueue_emit_job()).  Draining here
++       * serialized the CPU and GPU on nearly every NFS Most Wanted frame. */
+       result = kbase_renew_tiler_heap(queue);
+-      if (result != VK_SUCCESS)
++
++      /* Backpressure: the heap does not recycle chunks between renewals, so
++       * if the retired heap stays busy for 4x the renewal budget, drain the
++       * graphics subqueues once and renew, to bound the current heap. */
++      const uint32_t interval = kbase_tiler_heap_renew_interval();
++      if (result == VK_INCOMPLETE &&
++          ((interval && queue->kbase_tiler_submit_count >= 4ull * interval) ||
++           (renew_work && queue->kbase_tiler_work_count / 4 >= renew_work))) {
++         /* Only wait until the retired heap can be destroyed (the first
++          * entries emitted after its retirement completed), not for the
++          * whole backlog: a full drain stalled the submit thread 35-55 ms. */
++         uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT] = {0};
++         targets[PANVK_SUBQUEUE_VERTEX_TILER] = MIN2(
++            queue->kbase_retired_heaps[0].vt_jobs + 1,
++            queue->subqueues[PANVK_SUBQUEUE_VERTEX_TILER].kbase.emitted_jobs);
++         targets[PANVK_SUBQUEUE_FRAGMENT] = MIN2(
++            queue->kbase_retired_heaps[0].frag_jobs + 1,
++            queue->subqueues[PANVK_SUBQUEUE_FRAGMENT].kbase.emitted_jobs);
++         result = kbase_wait_sync_targets(queue, targets, UINT64_MAX);
++         if (result != VK_SUCCESS)
++            return result;
++         result = kbase_renew_tiler_heap(queue);
++      }
++
++      if (result < 0)
+          return vk_queue_set_lost(&queue->vk,
+                                   "kbase: tiler heap renewal failed");
+ 
+-      queue->kbase_tiler_submit_count = 0;
+-      queue->kbase_tiler_work_count = 0;
++      if (result == VK_SUCCESS) {
++         queue->kbase_tiler_submit_count = 0;
++         queue->kbase_tiler_work_count = 0;
++      }
+    }
+ 
+    return VK_SUCCESS;
