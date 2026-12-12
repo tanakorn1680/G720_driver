@@ -9,7 +9,7 @@ Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not gu
 - `main` @ patches 0002 + 0003 is built: release `anbfd-run-8` (zip = importable driver). User downloaded, tested, and ran the full benchmark.
 - 0002: ANB swapchain picks a seekable dma-buf fd (fixes GTA V `vkCreateSwapchainKHR` -1000072003). 0003: two hot-path info logs -> debug. 0001 is already upstream.
 - **Performance: no measurable difference vs the normal driver.** Exact name/version of the "normal driver" is not recorded.
-- **`anbfd-run-10` tested by the user: no measurable fps difference vs run8 (table below). Open: keep or delete 0004; GPU faults / memory growth not reported.** (patch 0004: tiler heap renewal without CPU graphics drain; ported from `zenithblue-oss/panvk-kbase-android` csf-v11 102/104/107). If bad, delete 0004 (run8 is the fallback).
+- **`anbfd-run-10` tested by the user: no measurable fps difference vs run8 (table below). User saw no freezes, crashes or artifacts. Open: keep or delete 0004; memory growth not measured.** (patch 0004: tiler heap renewal without CPU graphics drain; ported from `zenithblue-oss/panvk-kbase-android` csf-v11 102/104/107). If bad, delete 0004 (run8 is the fallback).
 - Other leads in that repo if asked: 192/224/0103 heap follow-ups. Their 0117/0118 (Android present) do not apply: our tree has no `panvk_android_swapchain`.
 - Do not change code speculatively; act on a concrete symptom or an explicit request.
 
@@ -29,6 +29,8 @@ Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not gu
 - No local Mesa build (no NDK); CI only.
 
 ## Only if performance is reopened
+- 12-13: user asked for a real speedup. Next step: his GTA V run at the lowest resolution (or DXVK_HUD=gpuload) to tell CPU-bound from GPU-bound, before any porting.
+- zenithblue v12 candidate: kbase incremental rendering (jm-v7-wip 0161 + 0174). Their gains are microbenchmarks; README reports FL fps within noise on v12. wonderkast02 has only docs commits since 2026-09.
 - Unmeasured lead: `panvk_queue_submit_ioctl_kbase()` (`csf/panvk_vX_gpu_queue.c`) CPU-blocks in `vk_sync_wait_many` for non-internal waits such as the Android acquire sync_file. Time it first; change only if significant.
 - Already checked: build uses -O3 + NDEBUG.
 - LTO tried (run 9, `63e98ad`): Mesa `meson.build` rejects it ("random issues", needs `allow-broken-lto`). Reverted; do not force it.
