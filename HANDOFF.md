@@ -29,5 +29,6 @@ Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not gu
 ## Only if performance is reopened
 - Unmeasured lead: `panvk_queue_submit_ioctl_kbase()` (`csf/panvk_vX_gpu_queue.c`) CPU-blocks in `vk_sync_wait_many` for non-internal waits such as the Android acquire sync_file. Time it first; change only if significant.
 - Already checked: build uses -O3 + NDEBUG.
+- LTO tried (run 9, `63e98ad`): Mesa `meson.build` rejects it ("random issues", needs `allow-broken-lto`). Reverted; do not force it.
 
 Full crash analysis and CI history: this file at commit `defd526`.
