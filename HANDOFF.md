@@ -8,7 +8,7 @@ Last updated: 2026-12-13. Read this file first; §0b is newer than everything be
 - Added `patches/0003`: per-submit and per-dma-buf-BO `mesa_logi` -> `mesa_logd` (release default level is INFO; `logger_android` writes logcat + stderr). Expected gain small; **not measured**.
 - Next candidate (unmeasured, riskier): `panvk_queue_submit_ioctl_kbase()` blocks the CPU in `vk_sync_wait_many` for imported sync_file (Android acquire) waits. Time it first; only if significant, move the wait to a KCPU fence-wait -> CQS signal that the GPU waits on.
 - Checked, no action: build already uses -O3 with NDEBUG (`buildtype=release`, `b_ndebug=if-release`).
-- Baseline from user, 2026-12-13 00:18, 1662x768, 60 Hz, VSync off, average 38.5 fps. Passes 1-5 avg/min/max/%>=30: 43.3/6.9/75.8/98, 35.7/25.9/62.0/99, 34.9/19.5/63.8/88, 38.4/21.3/68.6/90, 40.3/19.4/79.0/95. Driver used was not stated; run8 had 0 downloads when checked afterwards, so it is probably NOT run8.
+- run8 result from user (user confirmed: downloaded and tested run8), 2026-12-13 00:18, 1662x768, 60 Hz, VSync off, average 38.5 fps. Passes 1-5 avg/min/max/%>=30: 43.3/6.9/75.8/98, 35.7/25.9/62.0/99, 34.9/19.5/63.8/88, 38.4/21.3/68.6/90, 40.3/19.4/79.0/95. Full 5-pass results of the normal/original driver are not recorded in this repo; get them before claiming better or worse.
 Repo: `tanakorn1680/G720_driver` · connector **A** · account **tanakorn1680** · user speaks **Thai** (reply in Thai).
 
 ## 0. TL;DR (ไทย)
