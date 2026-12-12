@@ -205,6 +205,7 @@ jobs:
           meson setup build --reconfigure \
               --cross-file android-cross.txt \
               -Dbuildtype=release \
+              -Db_lto=true -Db_lto_mode=thin \
               -Dplatforms=android,x11 \
               -Dandroid-stub=true \
               -Dandroid-libbacktrace=disabled \
