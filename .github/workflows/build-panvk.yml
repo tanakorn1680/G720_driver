@@ -262,6 +262,35 @@ jobs:
 
       # Release assets do not count against the Actions artifact storage quota
       # (which was exhausted and made the previous run fail at the upload step).
+      # The game's importer wants a .zip with meta.json at the root (AdrenoTools
+      # driver-pack layout); a bare .so is rejected ("no meta.json: not an
+      # AdrenoTools driver pack").
+      - name: Build importable driver zip (meta.json + .so)
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, zipfile, hashlib
+          n = "${{ github.run_number }}"
+          meta = {
+              "schemaVersion": 1,
+              "name": f"PanVK G720 ANBFD run{n}",
+              "description": "PanVK G720 (Mesa 26.3.0-devel, kbase/CSF) + ANB dma-buf fd selection patch. Experimental, not verified on device.",
+              "author": "tanakorn1680 (patched build of wonderkast02/panvk-g720-kbase-csf)",
+              "packageVersion": n,
+              "vendor": "Mesa",
+              "driverVersion": "Mesa 26.3.0-devel",
+              "minApi": 35,
+              "libraryName": "libvulkan_panfrost.so",
+          }
+          zpath = f"out/PanVK-G720-ANBFD-run{n}.zip"
+          with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+              z.writestr("meta.json", json.dumps(meta, indent=2) + "\n")
+              z.write("out/libvulkan_panfrost.so", "libvulkan_panfrost.so")
+          print(zipfile.ZipFile(zpath).namelist())
+          PY
+          (cd out && sha256sum PanVK-G720-ANBFD-run${{ github.run_number }}.zip >> SHA256SUMS.txt && cat SHA256SUMS.txt && ls -l)
+
       - name: Publish release (prerelease, not verified on device)
         working-directory: ${{ github.workspace }}
         env:
@@ -281,10 +310,11 @@ jobs:
             echo "SHA256: $sha"
             echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
+            echo "Import the .zip (meta.json + .so) in the game's driver manager, not the bare .so."
             echo "NOT verified on device yet."
           } > notes.md
           gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
-          gh release create "$tag" out/libvulkan_panfrost.so out/SHA256SUMS.txt \
+          gh release create "$tag" out/PanVK-G720-ANBFD-run${{ github.run_number }}.zip out/libvulkan_panfrost.so out/SHA256SUMS.txt \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --prerelease \
