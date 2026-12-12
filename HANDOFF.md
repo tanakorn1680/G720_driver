@@ -9,7 +9,9 @@ Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not gu
 - `main` @ patches 0002 + 0003 is built: release `anbfd-run-8` (zip = importable driver). User downloaded, tested, and ran the full benchmark.
 - 0002: ANB swapchain picks a seekable dma-buf fd (fixes GTA V `vkCreateSwapchainKHR` -1000072003). 0003: two hot-path info logs -> debug. 0001 is already upstream.
 - **Performance: no measurable difference vs the normal driver.** Exact name/version of the "normal driver" is not recorded.
-- **No open task.** He asked whether more work is really needed and declined a timing build. Do not change code speculatively; act on a concrete symptom (crash, glitch, stutter with log) or an explicit request.
+- **Open: waiting for his device test of `anbfd-run-10`** (patch 0004: tiler heap renewal without CPU graphics drain; ported from `zenithblue-oss/panvk-kbase-android` csf-v11 102/104/107). Built in CI, not run on G720. Compare against run8; watch for GPU faults / device lost / memory growth. If bad, delete 0004 (run8 is the fallback).
+- Other leads in that repo if asked: Android present fence/thread (jm-v7-wip 0117/0118), 192/224/0103 heap follow-ups.
+- Do not change code speculatively; act on a concrete symptom or an explicit request.
 
 ## Benchmarks (1662x768, 60 Hz, VSync off, one run each; avg/min/%>=30)
 | Pass | Normal, 12-12 21:54 (avg 38.4) | Run8, 12-13 00:18 (avg 38.5) |
