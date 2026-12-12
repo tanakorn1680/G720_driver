@@ -127,7 +127,9 @@ jobs:
               -DSPIRV_WERROR=OFF
           cmake --build build --target install -j"$(nproc)"
 
-          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          # NOT exported via GITHUB_ENV: this is an x86-64 build for the HOST tools only.
+          # Leaking it into the Android cross build made meson pick it up (wrong arch,
+          # include path prefixed with the NDK sysroot -> libspirv.h not found).
           PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" pkg-config --modversion --libs --cflags SPIRV-Tools
 
       - name: Generate host tools
@@ -139,6 +141,8 @@ jobs:
           echo "default llvm-config: $(llvm-config --version 2>/dev/null || echo none)"
           echo "llvm-config-20:      $(llvm-config-20 --version)"
           export LLVM_CONFIG=/usr/bin/llvm-config-20
+          # Host-only SPIRV-Tools prefix from the step above (absent if distro pkg was used)
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/spirv-prefix/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           printf "[binaries]\nllvm-config = '/usr/bin/llvm-config-20'\n" > llvm20.ini
 
           meson setup build-host --native-file llvm20.ini \
