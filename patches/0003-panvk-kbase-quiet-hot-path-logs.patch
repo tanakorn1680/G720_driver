@@ -1,0 +1,30 @@
+panvk/kbase: demote hot-path info logs to debug
+
+Release builds default to MESA_LOG_INFO, so these reach logcat (and stderr,
+see logger_android) on every native-wait queue submit and every dma-buf BO
+allocation. No functional change.
+
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -2850,7 +2850,7 @@
+    }
+ 
+    if (native_gpu_waits)
+-      mesa_logi("kbase: SYNC-A3 native GPU internal wait path active (%u cells)",
++      mesa_logd("kbase: SYNC-A3 native GPU internal wait path active (%u cells)",
+                 gpu_wait_count);
+ 
+    /* Flush pending synchronization requests before submitting the job, to
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1730,7 +1730,7 @@
+ 
+    pan_kmod_bo_init(&kbase_bo->base, dev, exclusive_vm, bo_size, flags,
+                     handle);
+-   mesa_logi("kbase_kmod_bo_alloc_dmabuf: succeeded for %d, bo_size=%lu, handle=%u", kbase_bo->dmabuf_fd, bo_size, handle);
++   mesa_logd("kbase_kmod_bo_alloc_dmabuf: succeeded for %d, bo_size=%lu, handle=%u", kbase_bo->dmabuf_fd, bo_size, handle);
+    return &kbase_bo->base;
+ 
+ err_unmap_gpu:
