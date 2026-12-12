@@ -1,0 +1,77 @@
+From: tanakorn1680 <tanakorn1680@users.noreply.github.com>
+Subject: [PATCH] vk/android: select the seekable dma-buf fd for ANB swapchain images
+
+vkCreateSwapchainKHR fails with VK_ERROR_INVALID_EXTERNAL_HANDLE
+(-1000072003) on Xiaomi 15T (MT6899 / Mali-G720, Android 16), killing GTA V.
+
+Call chain from the crash log:
+
+  vk_android_import_anb_memory()          uses anb->handle->data[0]
+    -> panvk_GetMemoryFdPropertiesKHR()
+      -> pan_kmod_bo_import()             lseek(fd, 0, SEEK_END) fails/0
+         "invalid dmabuf size"
+    -> VK_ERROR_INVALID_EXTERNAL_HANDLE
+  -> "vkCreateImage w/ native buffer failed" -> swapchain creation fails
+
+The AHB paths (get_valid_dma_buf_fd() in panvk_android.c and the fd scan in
+vk_android.c) already look for a seekable fd in handle->data[]; the ANB
+(swapchain) path still hard-coded data[0]. Use the same selection there, and
+log every candidate so the next crash log shows what the gralloc handle
+really contains.
+
+Base: wonderkast02/panvk-g720-kbase-csf @ g720-development
+---
+ src/vulkan/runtime/vk_android.c | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 703648d..e3523eb 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -190,6 +190,35 @@ vk_gralloc_to_drm_explicit_layout(
+    return VK_SUCCESS;
+ }
+ 
++/* Pick the dma-buf fd out of a gralloc native_handle.
++ *
++ * handle->data[0] is not guaranteed to be the pixel buffer: some gralloc
++ * implementations (seen on MediaTek MT6899 / Android 16) place other fds in
++ * front of it. Importing such an fd makes pan_kmod_bo_import() fail with
++ * "invalid dmabuf size" (lseek(SEEK_END) fails), which surfaces as
++ * VK_ERROR_INVALID_EXTERNAL_HANDLE from vkCreateSwapchainKHR.
++ * The AHB path already scans for a seekable fd; do the same for ANB.
++ */
++static int
++vk_android_select_dma_buf_fd(const native_handle_t *handle)
++{
++   for (int i = 0; i < handle->numFds; i++) {
++      const int fd = handle->data[i];
++      if (fd < 0)
++         continue;
++
++      const off_t size = lseek(fd, 0, SEEK_END);
++      mesa_logi("%s: fd[%d]=%d numFds=%d size=%lld%s", __func__, i, fd,
++                handle->numFds, (long long)size,
++                size < 0 ? " (not seekable)" : "");
++      if (size > 0)
++         return fd;
++   }
++
++   /* Nothing usable found: keep the historical behaviour. */
++   return handle->data[0];
++}
++
+ VkResult
+ vk_android_import_anb_memory(struct vk_device *device,
+                              struct vk_image *image,
+@@ -198,7 +227,7 @@ vk_android_import_anb_memory(struct vk_device *device,
+ {
+    assert(anb && anb->handle && anb->handle->numFds > 0);
+ 
+-   int dma_buf_fd = anb->handle->data[0];
++   int dma_buf_fd = vk_android_select_dma_buf_fd(anb->handle);
+ 
+    /* Query image memory requirements for size and supported memory types */
+    VkMemoryRequirements mem_reqs;
+-- 
+2.53.0
