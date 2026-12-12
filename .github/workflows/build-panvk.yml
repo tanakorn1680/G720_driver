@@ -90,6 +90,46 @@ jobs:
           python -m pip install --upgrade pip
           pip install mako PyYAML meson ninja packaging
 
+      - name: Provide SPIRV-Tools (>= 2024.1)
+        run: |
+          set -euo pipefail
+          lsb_release -ds || true
+          apt-cache policy libspirv-tools-dev spirv-tools | grep -E '^[a-z]|Candidate' || true
+          echo "pkg-config SPIRV-Tools (apt, before): $(pkg-config --modversion SPIRV-Tools 2>/dev/null || echo none)"
+
+          # 1) Try the distro dev package (ships SPIRV-Tools.pc where available)
+          sudo apt-get install -y libspirv-tools-dev || echo "libspirv-tools-dev not installable"
+
+          if pkg-config --atleast-version=2024.1 SPIRV-Tools 2>/dev/null; then
+            echo "Using distro SPIRV-Tools $(pkg-config --modversion SPIRV-Tools)"
+            exit 0
+          fi
+
+          # 2) Fall back: build pinned SPIRV-Tools + matching SPIRV-Headers from source
+          SPIRV_TOOLS_TAG=v2025.1
+          PREFIX="$RUNNER_TEMP/spirv-prefix"
+          git ls-remote --exit-code --tags https://github.com/KhronosGroup/SPIRV-Tools "refs/tags/$SPIRV_TOOLS_TAG"
+          git clone --depth 1 --branch "$SPIRV_TOOLS_TAG" https://github.com/KhronosGroup/SPIRV-Tools "$RUNNER_TEMP/SPIRV-Tools"
+          cd "$RUNNER_TEMP/SPIRV-Tools"
+          HDR_REV=$(grep -oE "'spirv_headers_revision': *'[0-9a-f]{40}'" DEPS | grep -oE '[0-9a-f]{40}')
+          [ -n "$HDR_REV" ] || { echo "cannot read spirv_headers_revision from DEPS"; exit 1; }
+          echo "SPIRV-Headers revision: $HDR_REV"
+          git clone https://github.com/KhronosGroup/SPIRV-Headers external/spirv-headers
+          git -C external/spirv-headers checkout "$HDR_REV"
+
+          cmake -S . -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+              -DCMAKE_INSTALL_LIBDIR=lib \
+              -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+              -DSPIRV_SKIP_TESTS=ON \
+              -DSPIRV_SKIP_EXECUTABLES=ON \
+              -DSPIRV_WERROR=OFF
+          cmake --build build --target install -j"$(nproc)"
+
+          echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
+          PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}" pkg-config --modversion --libs --cflags SPIRV-Tools
+
       - name: Generate host tools
         run: |
           # Mesa requires SPIRV-LLVM-Translator == the selected LLVM major.minor.
