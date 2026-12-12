@@ -92,7 +92,16 @@ jobs:
 
       - name: Generate host tools
         run: |
-          meson setup build-host \
+          # Mesa requires SPIRV-LLVM-Translator == the selected LLVM major.minor.
+          # Pin LLVM 20 (matches the installed -20 packages) instead of whatever
+          # unversioned llvm-config the runner image ships.
+          ls /usr/bin/llvm-config* || true
+          echo "default llvm-config: $(llvm-config --version 2>/dev/null || echo none)"
+          echo "llvm-config-20:      $(llvm-config-20 --version)"
+          export LLVM_CONFIG=/usr/bin/llvm-config-20
+          printf "[binaries]\nllvm-config = '/usr/bin/llvm-config-20'\n" > llvm20.ini
+
+          meson setup build-host --native-file llvm20.ini \
               -Dplatforms=[] \
               -Dgallium-drivers=[] \
               -Dvulkan-drivers=[] \
