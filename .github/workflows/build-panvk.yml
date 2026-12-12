@@ -1,0 +1,166 @@
+name: Build PanVK G720 (patched)
+
+# Builds libvulkan_panfrost.so for Android (aarch64) from the upstream
+# wonderkast02/panvk-g720-kbase-csf tree plus every patches/00[2-9]*.patch in
+# this repo (0001 is already part of upstream and is not re-applied).
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Upstream ref (branch, tag or full SHA)"
+        required: false
+        default: "ca163891e8d3367c4b65ecaf7dcb7452545f4172"
+  push:
+    paths:
+      - "patches/*.patch"
+      - ".github/workflows/build-panvk.yml"
+
+concurrency:
+  group: build-panvk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: wonderkast02/panvk-g720-kbase-csf
+  # g720-development @ "docs: sync G720 public status after Beta 2 release"
+  UPSTREAM_REF: ${{ inputs.base_ref || 'ca163891e8d3367c4b65ecaf7dcb7452545f4172' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: mesa
+
+    steps:
+      - name: Checkout this repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: driver
+
+      - name: Checkout upstream Mesa/PanVK tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: mesa
+
+      - name: Apply patches
+        run: |
+          set -euo pipefail
+          n=0
+          for p in ../driver/patches/00[2-9]*.patch; do
+            [ -e "$p" ] || continue
+            echo "::group::apply $p"
+            git apply --check "$p"
+            git apply "$p"
+            echo "::endgroup::"
+            n=$((n+1))
+          done
+          [ "$n" -gt 0 ] || { echo "no patches found"; exit 1; }
+          git diff --stat
+
+      - name: Patch anon_file.c for memfd_create
+        run: |
+          # SDK 30+ has native memfd_create in the NDK
+          sed -i 's/#if defined(HAVE_MEMFD_CREATE) \&\& !defined __TERMUX__/#if defined(HAVE_MEMFD_CREATE)/' src/util/anon_file.c
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+              build-essential \
+              llvm-20-dev \
+              libclang-20-dev \
+              libclc-20-dev \
+              libllvmspirvlib-20-dev \
+              libelf-dev \
+              spirv-tools \
+              bison \
+              flex \
+              libdrm-dev \
+              pkg-config
+          python -m pip install --upgrade pip
+          pip install mako PyYAML meson ninja packaging
+
+      - name: Generate host tools
+        run: |
+          meson setup build-host \
+              -Dplatforms=[] \
+              -Dgallium-drivers=[] \
+              -Dvulkan-drivers=[] \
+              -Dtools=panfrost \
+              -Dprecomp-compiler=enabled \
+              -Dinstall-precomp-compiler=true \
+              -Dllvm=enabled \
+              -Dmesa-clc=enabled -Dinstall-mesa-clc=true
+
+          ninja -C build-host src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 src/panfrost/clc/panfrost_compile
+
+          ln -sf "build-host/src/compiler/clc/mesa_clc" "build-host/src/compiler/clc/mesa-clc"
+          ln -sf "build-host/src/compiler/spirv/vtn_bindgen2" "build-host/src/compiler/spirv/vtn-bindgen2"
+          echo "$GITHUB_WORKSPACE/mesa/build-host/src/compiler/clc" >> $GITHUB_PATH
+          echo "$GITHUB_WORKSPACE/mesa/build-host/src/compiler/spirv" >> $GITHUB_PATH
+          echo "$GITHUB_WORKSPACE/mesa/build-host/src/panfrost/clc" >> $GITHUB_PATH
+
+      - name: Configure Meson (Android aarch64)
+        env:
+          PKG_CONFIG_LIBDIR: ${{ github.workspace }}/mesa/shims
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export MESON_WORKING_DIR="$GITHUB_WORKSPACE/mesa"
+          envsubst < android.toml > android-cross.txt
+
+          meson setup build --reconfigure \
+              --cross-file android-cross.txt \
+              -Dbuildtype=release \
+              -Dplatforms=android,x11 \
+              -Dandroid-stub=true \
+              -Dandroid-libbacktrace=disabled \
+              -Dplatform-sdk-version=30 \
+              -Dglx=disabled \
+              -Dgbm=disabled \
+              -Degl=disabled \
+              -Dopengl=false \
+              -Dgles1=disabled \
+              -Dgles2=disabled \
+              -Dglvnd=disabled \
+              -Dvalgrind=disabled \
+              -Dgallium-drivers= \
+              -Dshared-glapi=disabled \
+              -Dzstd=disabled \
+              -Dmesa-clc=system \
+              -Dprecomp-compiler=system \
+              -Dvulkan-drivers=panfrost \
+              -Dllvm=disabled -Dpanfrost-kmds=kbase,panthor
+
+      - name: Compile
+        run: meson compile -C build
+
+      - name: Package and sanity-check
+        run: |
+          set -euo pipefail
+          so=build/src/panfrost/vulkan/libvulkan_panfrost.so
+          test -s "$so"
+          if grep -a -q "vk_android_select_dma_buf_fd" "$so"; then
+            echo "patch marker found in binary"
+          else
+            echo "::warning::patch marker string not found in libvulkan_panfrost.so"
+          fi
+          mkdir -p ../out
+          cp "$so" ../out/libvulkan_panfrost.so
+          (cd ../out && sha256sum libvulkan_panfrost.so | tee SHA256SUMS.txt && ls -l)
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PanVK-G720-anbfd-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
