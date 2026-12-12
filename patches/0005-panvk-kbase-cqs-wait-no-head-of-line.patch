@@ -1,0 +1,41 @@
+kbase: do not queue CQS waiters behind a sleeping waiter
+
+kbase_kmod_csf_wait_cqs64() holds kcpu.lock across a ppoll() of up to
+20 ms, so a second thread waiting on a different, possibly already
+finished, seqno blocks on the lock instead of rechecking it. Let the
+second thread nap for at most 0.5 ms and return to the caller loop.
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1063,6 +1063,8 @@
+    struct kbase_kmod_dev *kbase_dev =
+       container_of(dev, struct kbase_kmod_dev, base);
+    int ret = -1;
++   /* Held for a whole wait, like kcpu.lock which covers the poll below. */
++   static uint32_t waiter_active;
+ 
+    STATIC_ASSERT(sizeof(struct base_fence) == 8);
+    STATIC_ASSERT(sizeof(struct base_cqs_wait_operation_info) == 24);
+@@ -1071,6 +1073,13 @@
+    if (!kbase_dev->is_csf || (addr & 15))
+       return -1;
+ 
++   /* Do not queue behind another thread's sleep (up to 20 ms) for an
++    * unrelated seqno: nap briefly and let the caller recheck its own. */
++   if (p_atomic_cmpxchg(&waiter_active, 0, 1)) {
++      os_time_sleep(MIN2(timeout_ns / 1000, 500));
++      return 0;
++   }
++
+    simple_mtx_lock(&kbase_dev->kcpu.lock);
+    if (!kbase_dev->kcpu.valid)
+       goto out;
+@@ -1196,6 +1205,7 @@
+ 
+ out:
+    simple_mtx_unlock(&kbase_dev->kcpu.lock);
++   p_atomic_set(&waiter_active, 0);
+    return ret;
+ }
+ 
