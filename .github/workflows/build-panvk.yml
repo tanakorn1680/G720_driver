@@ -20,8 +20,17 @@ concurrency:
   group: build-panvk-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write   # needed to publish the .so as a GitHub Release asset
+
 env:
   UPSTREAM_REPO: wonderkast02/panvk-g720-kbase-csf
+  # ccache (meson picks it up automatically when it is on PATH)
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_NOHASHDIR: "true"
+  CCACHE_COMPILERCHECK: content
+  CCACHE_MAXSIZE: 1500M
   # g720-development @ "docs: sync G720 public status after Beta 2 release"
   UPSTREAM_REF: ${{ inputs.base_ref || 'ca163891e8d3367c4b65ecaf7dcb7452545f4172' }}
 
@@ -83,6 +92,7 @@ jobs:
               libllvmspirvlib-20-dev \
               libelf-dev \
               spirv-tools \
+              ccache \
               bison \
               flex \
               libdrm-dev \
@@ -90,7 +100,28 @@ jobs:
           python -m pip install --upgrade pip
           pip install mako PyYAML meson ninja packaging
 
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-v1-${{ env.UPSTREAM_REF }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-v1-${{ env.UPSTREAM_REF }}-
+            ccache-v1-
+
+      - name: Restore SPIRV-Tools prefix
+        id: spirv-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/spirv-prefix
+          # keep the tag in the key in sync with SPIRV_TOOLS_TAG below
+          key: spirv-tools-v2025.1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Reset ccache stats
+        run: ccache -z
+
       - name: Provide SPIRV-Tools (>= 2024.1)
+        if: steps.spirv-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           lsb_release -ds || true
@@ -211,10 +242,60 @@ jobs:
           cp "$so" ../out/libvulkan_panfrost.so
           (cd ../out && sha256sum libvulkan_panfrost.so | tee SHA256SUMS.txt && ls -l)
 
+      - name: ccache stats
+        if: always()
+        run: ccache -s
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-v1-${{ env.UPSTREAM_REF }}-${{ github.run_id }}
+
+      - name: Save SPIRV-Tools prefix
+        if: always() && steps.spirv-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/spirv-prefix
+          key: spirv-tools-v2025.1-${{ runner.os }}-${{ runner.arch }}
+
+      # Release assets do not count against the Actions artifact storage quota
+      # (which was exhausted and made the previous run fail at the upload step).
+      - name: Publish release (prerelease, not verified on device)
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="anbfd-run-${{ github.run_number }}"
+          marker=no
+          grep -a -q "vk_android_select_dma_buf_fd" out/libvulkan_panfrost.so && marker=yes
+          sha=$(cd out && sha256sum libvulkan_panfrost.so | cut -d' ' -f1)
+          {
+            echo "Experimental libvulkan_panfrost.so (Android aarch64)."
+            echo
+            echo "Base: $UPSTREAM_REPO @ $UPSTREAM_REF"
+            echo "Patches applied: $(ls driver/patches | grep -v '^0001-' | tr '\n' ' ')"
+            echo "Patch marker string present in binary: $marker"
+            echo "SHA256: $sha"
+            echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "NOT verified on device yet."
+          } > notes.md
+          gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create "$tag" out/libvulkan_panfrost.so out/SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --title "PanVK G720 ANB-fd build #${{ github.run_number }} (untested)" \
+              --notes-file notes.md
+
       - name: Upload artifact
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: PanVK-G720-anbfd-${{ github.run_number }}
           path: out/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 3
