@@ -2,7 +2,7 @@ name: Build PanVK G720 (patched)
 
 # Builds libvulkan_panfrost.so for Android (aarch64) from the upstream
 # wonderkast02/panvk-g720-kbase-csf tree plus every patches/00[2-9]*.patch in
-# this repo (0001 is already part of upstream and is not re-applied).
+# this repo, in name order (0001 is already part of upstream and is skipped).
 
 on:
   workflow_dispatch:
@@ -50,8 +50,9 @@ jobs:
         run: |
           set -euo pipefail
           n=0
-          for p in ../driver/patches/00[2-9]*.patch; do
+          for p in ../driver/patches/[0-9][0-9][0-9][0-9]-*.patch; do
             [ -e "$p" ] || continue
+            case "$(basename "$p")" in 0001-*) continue ;; esac
             echo "::group::apply $p"
             git apply --check "$p"
             git apply "$p"
