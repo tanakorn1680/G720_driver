@@ -1,0 +1,75 @@
+name: Import zenithblue shader-compile patches
+
+# Applies our patches to the upstream tree, then applies the listed zenithblue
+# csf-v11 patches in order (git apply --check first). If every one applies,
+# copies them into patches/ as 0011.. and pushes to main. Nothing is built here;
+# start build-panvk.yml afterwards (a push by GITHUB_TOKEN does not trigger it).
+
+on:
+  workflow_dispatch:
+    inputs:
+      list:
+        description: "zenithblue csf-v11 patch numbers, in order"
+        required: false
+        default: "152 153 154 160 162 163 164"
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          path: driver
+
+      - name: Checkout upstream tree
+        uses: actions/checkout@v4
+        with:
+          repository: wonderkast02/panvk-g720-kbase-csf
+          ref: ca163891e8d3367c4b65ecaf7dcb7452545f4172
+          path: mesa
+
+      - name: Checkout zenithblue
+        uses: actions/checkout@v4
+        with:
+          repository: zenithblue-oss/panvk-kbase-android
+          path: zen
+
+      - name: Apply ours, then the listed patches in order
+        working-directory: mesa
+        run: |
+          set -euo pipefail
+          for p in ../driver/patches/[0-9][0-9][0-9][0-9]-*.patch; do
+            case "$(basename "$p")" in 0001-*) continue ;; esac
+            git apply "$p"
+          done
+          last=$(ls ../driver/patches | sed -n 's/^\([0-9]\{4\}\)-.*/\1/p' | sort | tail -1)
+          n=$((10#$last))
+          : > ../imported.txt
+          for num in ${{ inputs.list }}; do
+            src=$(ls ../zen/patches/csf-v11/${num}-*.patch | head -1)
+            if ! git apply --check "$src"; then
+              echo "::error::FAIL $src"
+              exit 1
+            fi
+            git apply "$src"
+            n=$((n+1))
+            name=$(basename "$src" | sed 's/^[0-9]*-//')
+            dst=$(printf '../driver/patches/%04d-%s' "$n" "$name")
+            cp "$src" "$dst"
+            echo "OK $src -> $dst" | tee -a ../imported.txt
+          done
+
+      - name: Commit and push
+        working-directory: driver
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add patches
+          git commit -m "patches: import zenithblue csf-v11 ${{ inputs.list }} (RA/NIR shader compile time)"
+          git push origin HEAD:main
