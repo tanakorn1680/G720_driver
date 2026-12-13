@@ -1,0 +1,85 @@
+name: Probe zenithblue patches on our base
+
+# Dry run only: nothing is built or published. Applies our patches to the
+# upstream tree, then checks which zenithblue-oss/panvk-kbase-android patches
+# (BC emulation and memory trims) apply to it, alone and cumulatively.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/probe-zenith.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout this repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: driver
+
+      - name: Checkout upstream Mesa/PanVK tree
+        uses: actions/checkout@v4
+        with:
+          repository: wonderkast02/panvk-g720-kbase-csf
+          ref: ca163891e8d3367c4b65ecaf7dcb7452545f4172
+          path: mesa
+
+      - name: Checkout zenithblue
+        uses: actions/checkout@v4
+        with:
+          repository: zenithblue-oss/panvk-kbase-android
+          path: zen
+
+      - name: Apply our patches
+        working-directory: mesa
+        run: |
+          set -euo pipefail
+          for p in ../driver/patches/[0-9][0-9][0-9][0-9]-*.patch; do
+            case "$(basename "$p")" in 0001-*) continue ;; esac
+            git apply "$p"
+          done
+          git diff --stat | tail -1
+
+      - name: Mesa base facts
+        working-directory: mesa
+        run: |
+          ls src/panfrost/vulkan | head -80
+          grep -m3 -n "version" VERSION || cat VERSION
+          ls ../zen/patches/bcn-layer ../zen/patches/common | head -80
+
+      - name: Probe each patch alone
+        working-directory: mesa
+        run: |
+          set +e
+          ok=0; bad=0
+          for p in ../zen/patches/bcn-layer/* ../zen/patches/common/* ../zen/patches/csf/* ../zen/patches/csf-v11/*; do
+            [ -f "$p" ] || continue
+            case "$p" in *.patch) ;; *) continue ;; esac
+            if git apply --check "$p" >/dev/null 2>&1; then
+              echo "ALONE-OK   $p"; ok=$((ok+1))
+            else
+              echo "ALONE-FAIL $p"; bad=$((bad+1))
+            fi
+          done
+          echo "alone ok=$ok fail=$bad"
+
+      - name: Probe cumulative (apply what applies, in order)
+        working-directory: mesa
+        run: |
+          set +e
+          ok=0; bad=0
+          for p in ../zen/patches/common/*.patch ../zen/patches/csf/*.patch ../zen/patches/csf-v11/*.patch; do
+            [ -f "$p" ] || continue
+            if git apply "$p" >/dev/null 2>&1; then
+              echo "CUM-OK   $p"; ok=$((ok+1))
+            else
+              echo "CUM-FAIL $p"; bad=$((bad+1))
+            fi
+          done
+          echo "cumulative ok=$ok fail=$bad"
