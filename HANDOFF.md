@@ -6,6 +6,14 @@ Last updated: 2026-12-13. Repo `tanakorn1680/G720_driver`, connector **A**, acco
 Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not guess (e.g. which driver a run used) and do not claim an improvement without his device results.
 
 ## State
+- 12-13 (later): user asked to continue and make the driver as efficient and stable as possible, studying other repos. Commit `8136e13` = patches 0007-0010, CI run #17 (release `anbfd-run-17`, NOT tested on device; fallback `anbfd-run-14`/`16`). All were checked with `git apply` on pristine upstream + 0002-0006 (no compile possible locally). Sources: zenithblue csf-v11 171, 170, 192, 056, 222(log only).
+  - 0007 (171): Android property lookups cached per name (a miss = 3 lookups, about 1 ms with denied-access logs). Per submit the driver read `PANVK_KBASE_GPU_INTERNAL_WAITS` through this path.
+  - 0008 (170): Mesa shader disk cache ON by default on Android (stock turns it off). Inert without a writable `MESA_SHADER_CACHE_DIR`/`XDG_CACHE_HOME`/`$HOME/.cache`; `MESA_SHADER_CACHE_DISABLE=true` turns it off. Cache is keyed by driver BuildID.
+  - 0009 (192): `CS_TILER_HEAP_TERM` of retired heaps runs on the `panvk_heap` worker instead of the submit thread (zenithblue measured 1.5 ms p50 / 23 ms max). `PANVK_KBASE_ASYNC_HEAP_TERM=0` = old inline behaviour. Applies on top of our 0004.
+  - 0010: `PANVK_KBASE_GPU_INTERNAL_WAITS` read once; memory-budget query cached 100 ms (056); `kbase_queue_wait_current` info log -> debug.
+  - Reviewed, no change needed: 0005 (waiter_active released on every path via `out:`; caller loop is time-based so the 0.5 ms nap cannot trip the watchdog).
+  - Skipped on purpose: 058 (drops texture-cache invalidate for storage texel buffers too, correctness risk), 224 (smaller heaps = more OOM growth events), 186 (MTK SLC layout, G1-Ultra only), RA/NIR compile patches (152-164, 163: compile time, large).
+  - Not code: upstream has `PANVK_KBASE_DVFS=max|auto|default|<kHz>` (sysfs, needs permission to write `/sys/class/misc/<node>/device`). GPU-bound at 1662x768, so GPU clock matters; not tested.
 - 12-13: `anbfd-run-16` built (`0fa52f8`) = 0002-0005 + NEW 0006 (`0006-panvk-kbase-gpu-wait-acquire-fence.patch`, GPU waits for the Android acquire fence; unrelated to the removed stats 0006). User benchmark 12-13 11:11, 1662x768 (driver presumed run16, not confirmed): avg 42.2 (47.5/38.5/38.3/41.8/44.7; min 5.2/14.5/24.3/26.4/12.6) vs run11 41.5: +0.7, one run, no clear gain from 0006. Fallback: `anbfd-run-14`. Off switch: `PANVK_KBASE_GPU_ACQUIRE_WAIT=false`.
 - `main` @ patches 0002 + 0003 is built: release `anbfd-run-8` (zip = importable driver). User downloaded, tested, and ran the full benchmark.
 - 0002: ANB swapchain picks a seekable dma-buf fd (fixes GTA V `vkCreateSwapchainKHR` -1000072003). 0003: two hot-path info logs -> debug. 0001 is already upstream.
