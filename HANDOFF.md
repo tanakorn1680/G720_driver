@@ -6,7 +6,7 @@ Last updated: 2026-12-13. Repo `tanakorn1680/G720_driver`, connector **A**, acco
 Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not guess (e.g. which driver a run used) and do not claim an improvement without his device results.
 
 ## State
-- 12-13: `anbfd-run-16` built (`0fa52f8`) = 0002-0005 + NEW 0006 (`0006-panvk-kbase-gpu-wait-acquire-fence.patch`, GPU waits for the Android acquire fence; unrelated to the removed stats 0006). Not tested on device, fps effect unknown. Fallback: `anbfd-run-14`. Off switch: `PANVK_KBASE_GPU_ACQUIRE_WAIT=false`.
+- 12-13: `anbfd-run-16` built (`0fa52f8`) = 0002-0005 + NEW 0006 (`0006-panvk-kbase-gpu-wait-acquire-fence.patch`, GPU waits for the Android acquire fence; unrelated to the removed stats 0006). User benchmark 12-13 11:11, 1662x768 (driver presumed run16, not confirmed): avg 42.2 (47.5/38.5/38.3/41.8/44.7; min 5.2/14.5/24.3/26.4/12.6) vs run11 41.5: +0.7, one run, no clear gain from 0006. Fallback: `anbfd-run-14`. Off switch: `PANVK_KBASE_GPU_ACQUIRE_WAIT=false`.
 - `main` @ patches 0002 + 0003 is built: release `anbfd-run-8` (zip = importable driver). User downloaded, tested, and ran the full benchmark.
 - 0002: ANB swapchain picks a seekable dma-buf fd (fixes GTA V `vkCreateSwapchainKHR` -1000072003). 0003: two hot-path info logs -> debug. 0001 is already upstream.
 - **Performance: no measurable difference vs the normal driver.** Exact name/version of the "normal driver" is not recorded.
