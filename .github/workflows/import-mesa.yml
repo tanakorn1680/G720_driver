@@ -1,0 +1,84 @@
+name: Import Mesa fixes
+
+# Turns upstream Mesa commits (mirror chaotic-aur/mesa-mirror) into two patches
+# on top of our patch stack. The output must match the sha256 of the files that
+# were generated and apply-checked beforehand, then build-panvk.yml is started.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/import-mesa.yml"
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          path: driver
+
+      - name: Checkout upstream tree
+        uses: actions/checkout@v4
+        with:
+          repository: wonderkast02/panvk-g720-kbase-csf
+          ref: ca163891e8d3367c4b65ecaf7dcb7452545f4172
+          path: mesa
+
+      - name: Generate patches
+        run: |
+          set -euo pipefail
+          STAB="6eccd73966b9d4a348aa7cff8db2b64b68556117 80925ed06c4752f105f332ac31f72c30d0d2ce03 81db71cfba059a0080021b6bedd9711d890c34ca d7d2cd7b19e1bac0e86ebff803e633efc3b2688c 4487dd7b89e0feab47b587b008d5e7ca67e8736e 4ecc49663347572580acddee5229df36bc843b84 fbb4993c5d7781c4fcbfba018b938ee9a587eb85 35286d01f8fabbcf00256ed5635116d647588336 75917d5ab9d1f88ce113c79440ae7836dc46508b ae53b11de65dc94e05258f234a88ce818ee16f45 e3de6450c6453afe144dd1b8ad8b9b66bbf4b408 d5b01381b99cc1599140834a1e638b1b139c1c79 774dac2f1e4db028a0807cb4421310416eb8daa4 45e9b72cbfe7b1ccb80d78396d048d007e75421b 427961daf18fc511c52b1b6370cb60c0db642685 a8bbdb128da4cdf55a86fff83e19755b54732478 25e6c2fd5984e7a8c8f675d49cedd48c708a275d 26b8bf7217c7aca2c744ed501dba68d25b17b205 990084eb0528c573338278f7812ed49886aa5e1c 4ada2651c222ecfd8e4e52ea11b2c93807bd3737 9925cc74c515eee8398a2f1c3bde67aa37c73f24"
+          COMP="f572b93caf32c93e886c8b857e2d44bf5da35f09 3111d15c9352fa3fc1fb4c59d5278b533a4d8826 d00b719c453d504b9b2a525aa1a68034059b0b67 6f9da7babb9c874783c342577ff72b50667f6cbb d0379e79fbd7d86b33404c2e6e992dd01fb9db9c 33e6787644a05af64415690e9ed466f1aab51d5a 1ff5e912289279e37a990ddca3dba5d9419df93c cf98950a3f548751301091ae4a224b8c8f59d988 8ecd94881358bec678cd9a1018c104bb0a0c58f4 fcc116afda3013c5840483da3030eed204611586"
+
+          git init -q up
+          git -C up remote add origin https://github.com/chaotic-aur/mesa-mirror
+          git -C up fetch -q --depth=2 origin $STAB $COMP
+
+          cd mesa
+          git config user.name x
+          git config user.email x@x
+          for p in ../driver/patches/[0-9][0-9][0-9][0-9]-*.patch; do
+            case "$(basename "$p")" in 0001-*|0008-*|0009-*) continue ;; esac
+            git apply "$p"
+          done
+          git add -A
+          git commit -qm ours
+
+          gen() {
+            out=$1; shift
+            for c in "$@"; do
+              git -C ../up diff --full-index --no-renames "$c~1" "$c" -- src/panfrost ':!src/panfrost/ci' > ../pick.patch
+              git apply ../pick.patch 2>/dev/null || patch -p1 -F3 -f -s --no-backup-if-mismatch < ../pick.patch
+            done
+            git add -A
+            git diff --cached --full-index --no-renames > "$out"
+            git commit -qm pick
+          }
+          gen ../driver/patches/0008-panvk-mesa-26.3-stability-backports.patch $STAB
+          gen ../driver/patches/0009-pan-mesa-26.3-compiler-backports.patch $COMP
+
+          cd ../driver/patches
+          sha256sum -c <<'EOF'
+          0b7e0de6aa37d0dadf72386f702011d6060de6c21102afd152e8b735d37b14d8  0008-panvk-mesa-26.3-stability-backports.patch
+          e7efe105edf0e45c19308f8a01282b9d593e3bf5605c0c7139994425465cc34c  0009-pan-mesa-26.3-compiler-backports.patch
+          EOF
+
+      - name: Commit, push and start the build
+        working-directory: driver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add patches
+          git commit -m "patches 0008/0009: Mesa 26.3 stability and compiler backports"
+          git push origin HEAD:main
+          gh workflow run build-panvk.yml --repo "$GITHUB_REPOSITORY" --ref main
