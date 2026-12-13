@@ -1,13 +1,22 @@
 panvk/kbase: log where the submit thread blocks
 
-Diagnostic only.  One kbase-stats line every 5 s: acquire CPU waits, how
-often the GPU ran dry during them, and heap renewal time.
+Diagnostic only.  One kbase-stats line every 5 s to logcat and to
+/sdcard/Download/panvk-stats.txt: acquire CPU waits, how often the GPU
+ran dry during them, and heap renewal time.
 
 diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
-index 27e5c3b..763074c 100644
+index 27e5c3b..913368e 100644
 --- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
 +++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
-@@ -2912,6 +2912,52 @@ kbase_collect_internal_gpu_waits(
+@@ -29,6 +29,7 @@
+ #ifdef HAVE_PAN_KMOD_KBASE
+ #include <errno.h>
+ #include <inttypes.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <unistd.h>
+ #include "drm-uapi/mali_kbase_ioctl.h"
+@@ -2912,6 +2913,61 @@ kbase_collect_internal_gpu_waits(
     return *wait_count != 0;
  }
  
@@ -44,15 +53,24 @@ index 27e5c3b..763074c 100644
 +   if (now - kbase_stats.start < 5000000000ll)
 +      return;
 +
-+   mesa_logi("kbase-stats: %" PRId64 " ms submits %u idle %u | cpuwait %u "
-+             "total %" PRId64 " max %" PRId64 " ms drained %u | renew %u "
-+             "total %" PRId64 " max %" PRId64 " ms",
-+             (now - kbase_stats.start) / 1000000, kbase_stats.submits,
-+             kbase_stats.idle_submits, kbase_stats.waits,
-+             kbase_stats.wait_ns / 1000000,
-+             kbase_stats.wait_max_ns / 1000000, kbase_stats.drained,
-+             kbase_stats.renews, kbase_stats.renew_ns / 1000000,
-+             kbase_stats.renew_max_ns / 1000000);
++   char line[256];
++   snprintf(line, sizeof(line),
++            "kbase-stats: %" PRId64 " ms submits %u idle %u | cpuwait %u "
++            "total %" PRId64 " max %" PRId64 " ms drained %u | renew %u "
++            "total %" PRId64 " max %" PRId64 " ms",
++            (now - kbase_stats.start) / 1000000, kbase_stats.submits,
++            kbase_stats.idle_submits, kbase_stats.waits,
++            kbase_stats.wait_ns / 1000000,
++            kbase_stats.wait_max_ns / 1000000, kbase_stats.drained,
++            kbase_stats.renews, kbase_stats.renew_ns / 1000000,
++            kbase_stats.renew_max_ns / 1000000);
++   mesa_logi("%s", line);
++   /* Also to a file: logcat is not readable on an unrooted phone alone. */
++   FILE *out = fopen("/sdcard/Download/panvk-stats.txt", "a");
++   if (out) {
++      fprintf(out, "%s\n", line);
++      fclose(out);
++   }
 +   memset(&kbase_stats, 0, sizeof(kbase_stats));
 +   kbase_stats.start = now;
 +}
@@ -60,7 +78,7 @@ index 27e5c3b..763074c 100644
  /* Incoming CPU syncs are resolved before emission.  The new work itself is
   * only published here; completion is represented by the seqno snapshot and
   * consumed later by fence/semaphore waits. */
-@@ -2949,12 +2995,27 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
+@@ -2949,12 +3005,27 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
        kbase_collect_internal_gpu_waits(submit, vk_submit, gpu_waits,
                                         &gpu_wait_count);
  
@@ -88,7 +106,7 @@ index 27e5c3b..763074c 100644
     }
  
     if (native_gpu_waits)
-@@ -3028,6 +3089,7 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
+@@ -3028,6 +3099,7 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
         (queue->kbase_tiler_submit_count >=
             kbase_tiler_heap_renew_interval() ||
          (renew_work && queue->kbase_tiler_work_count >= renew_work))) {
@@ -96,7 +114,7 @@ index 27e5c3b..763074c 100644
        /* No graphics drain: in-flight entries keep the retired heap and its
         * descriptor slot (see kbase_subqueue_emit_job()).  Draining here
         * serialized the CPU and GPU on nearly every NFS Most Wanted frame. */
-@@ -3064,6 +3126,11 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
+@@ -3064,6 +3136,11 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
           queue->kbase_tiler_submit_count = 0;
           queue->kbase_tiler_work_count = 0;
        }
