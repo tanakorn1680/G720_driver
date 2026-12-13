@@ -2,6 +2,13 @@
 
 Last updated: 2026-12-13. Repo `tanakorn1680/G720_driver`, connector **A**, account **tanakorn1680**.
 
+## STANDING TASK — READ FIRST (from the user, final)
+เป้าหมายชัดเจนแล้ว ไม่ต้องถามซ้ำ: optimize ไดรเวอร์นี้ขั้นสุด ใช้ทุกเทคนิคขั้นสูง ศึกษาจาก repo คนอื่นและจากอินเทอร์เน็ตทุกที่ (ไม่จำกัดแค่ repo นี้หรือ zenithblue) แล้วพลิกแพลงประยุกต์ใช้ ให้ประสิทธิภาพและเสถียรที่สุดเท่าที่เป็นไปได้
+- Goal is final and already stated. Do NOT ask him to restate it, do NOT ask clarifying questions about it, do NOT answer with a 'nothing left to change' summary or re-report what this file already says. Start working: search the wider internet (Mesa MRs/release notes, Collabora blog, other Mali/PanVK Android driver repos, Winlator/emulator driver projects, Arm docs), pick techniques that apply to G720 (v12, kbase CSF) and GPU-bound 1662x768, port them as patches/NNNN-*.patch, verify with `git apply --check`, push to main so CI builds.
+- He only sends benchmarks when a new build exists; he is not there to direct each step.
+- Keep the rules below: correctness before performance, no claims of speedup without his device numbers, no asking him for logs or retests, Thai and short in replies.
+- He gets very angry at: repeated questions, going back over the same repo, stopping to report instead of working.
+
 ## User
 Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not claim an improvement without his device results. Every benchmark he posts is for the driver build he says (or the latest build): treat run numbers as confirmed, never write 'presumed/assumed/not confirmed', never ask him to confirm. He gets angry about this; if a run were wrong he would say so himself.
 
