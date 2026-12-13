@@ -1,0 +1,530 @@
+diff --git a/src/panfrost/compiler/bifrost/bi_helper_invocations.c b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+index e7b32aecffe33f05efd89afc29d593a6bf7e7b18..fc310f84f3f41c0e3352cc2c81cda703bb091270 100644
+--- a/src/panfrost/compiler/bifrost/bi_helper_invocations.c
++++ b/src/panfrost/compiler/bifrost/bi_helper_invocations.c
+@@ -1,5 +1,6 @@
+ /*
+  * Copyright (C) 2019-2021 Collabora, Ltd.
++ * Copyright (C) 2026 Arm Ltd.
+  * SPDX-License-Identifier: MIT
+  */
+ 
+@@ -237,6 +238,13 @@ bi_helper_block_update(BITSET_WORD *deps, bi_block *block)
+    return progress;
+ }
+ 
++static bool
++bi_is_tls_store(const bi_instr *I)
++{
++   return bi_get_opcode_props(I)->message == BIFROST_MESSAGE_STORE &&
++          I->seg == BI_SEG_TL;
++}
++
+ void
+ bi_analyze_helper_requirements(bi_context *ctx)
+ {
+@@ -246,7 +254,7 @@ bi_analyze_helper_requirements(bi_context *ctx)
+     * derivatives and the sources of conditional branch instructions */
+ 
+    bi_foreach_instr_global(ctx, I) {
+-      if (bi_instr_uses_helpers(I)) {
++      if (bi_instr_uses_helpers(I) || bi_is_tls_store(I)) {
+          bi_foreach_ssa_src(I, s)
+             BITSET_SET(deps, I->src[s].value);
+       } else {
+diff --git a/src/panfrost/compiler/bifrost/bi_lower_spill.c b/src/panfrost/compiler/bifrost/bi_lower_spill.c
+index 16295f7e6de37d92b41e82b5a30bf1e94d744398..87c1a177a0d6a316437eba65940208e3429602bf 100644
+--- a/src/panfrost/compiler/bifrost/bi_lower_spill.c
++++ b/src/panfrost/compiler/bifrost/bi_lower_spill.c
+@@ -41,34 +41,41 @@ lower_memmov(struct lower_spill_ctx* ctx, bi_instr *I, uint32_t tls_base)
+    bi_remove_instruction(I);
+ }
+ 
++/* For vector phis, bi_out_of_ssa expects the width in bi_instr::table. */
+ static void
+-lower_mem_phi(struct lower_spill_ctx* ctx, bi_instr *I, uint32_t tls_base)
++lower_phi_size(struct lower_spill_ctx *ctx, bi_instr *I)
+ {
+    assert(I->op == BI_OPCODE_PHI);
+    assert(I->nr_dests == 1);
+ 
+-   /* PHIs get lowered in bi_out_of_ssa, which expects memory operands to
+-    * provide the actual TLS offset as bi_index::value.
+-    */
++#ifndef NDEBUG
++   /* Sanity check. */
+ 
+    unsigned words = 1;
++   words = MAX2(words, ctx->sizes[I->dest[0].value]);
+ 
+-   if (I->dest[0].memory)
+-      words = MAX2(words, ctx->sizes[I->dest[0].value]);
++   bi_foreach_ssa_src(I, s)
++      words = MAX2(words, ctx->sizes[I->src[s].value]);
+ 
+-   bi_foreach_src(I, s) {
+-      if (I->src[s].memory)
+-         words = MAX2(words, ctx->sizes[I->src[s].value]);
+-   }
++   assert(words == ctx->sizes[I->dest[0].value]);
++#endif
++
++   I->table = ctx->sizes[I->dest[0].value];
++   assert(I->table <= 4);
++}
++
++static void
++lower_mem_phi(struct lower_spill_ctx *ctx, bi_instr *I, uint32_t tls_base)
++{
++   assert(I->op == BI_OPCODE_PHI);
++   assert(I->nr_dests == 1);
+ 
+-   assert(words <= 4);
+-   I->table = words;
++   /* PHIs get lowered in bi_out_of_ssa, which expects memory operands to
++    * provide the actual TLS offset as bi_index::value.
++    */
+ 
+    if (I->dest[0].memory) {
+       const bi_index dst = I->dest[0];
+-      /* Preserve the memory value long enough to look up its assigned TLS
+-       * slot. bi_out_of_ssa uses I->table to lower all words of the PHI.
+-       */
+       I->dest[0].value = tls_base + ctx->tls_loc[dst.value];
+    }
+ 
+@@ -122,6 +129,12 @@ bi_lower_spill(bi_context* ctx, uint32_t tls_base) {
+ 
+    assign_tls_locations(&lctx);
+ 
++   /* Before adding SSA values, lower phi sizes. */
++   bi_foreach_instr_global_safe(ctx, I) {
++      if (I->op == BI_OPCODE_PHI)
++         lower_phi_size(&lctx, I);
++   }
++
+    bi_foreach_instr_global_safe(ctx, I) {
+       switch (I->op) {
+       case BI_OPCODE_MEMMOV:
+diff --git a/src/panfrost/compiler/bifrost/bi_opt_mod_props.c b/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
+index 503d339af159df4912cb20fb6514b8151c7649d0..01a62666fdc842555439860a4da388ce1562562f 100644
+--- a/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
++++ b/src/panfrost/compiler/bifrost/bi_opt_mod_props.c
+@@ -370,13 +370,15 @@ bi_optimizer_result_type(bi_instr *I, bi_instr *mux)
+    if (bi_get_opcode_props(I)->size != bi_get_opcode_props(mux)->size)
+       return false;
+ 
++   enum bi_result_type result_type;
++
+    if (bi_is_fixed_mux(mux, 32, bi_imm_f32(1.0)) ||
+        bi_is_fixed_mux(mux, 16, bi_imm_f16(1.0))) {
+ 
+       if (!bi_takes_float_result_type(I->op))
+          return false;
+ 
+-      I->result_type = BI_RESULT_TYPE_F1;
++      result_type = BI_RESULT_TYPE_F1;
+    } else if (bi_is_fixed_mux(mux, 32, bi_imm_u32(1)) ||
+               bi_is_fixed_mux(mux, 16, bi_imm_u16(1)) ||
+               bi_is_fixed_mux(mux, 8, bi_imm_u8(1))) {
+@@ -384,12 +386,29 @@ bi_optimizer_result_type(bi_instr *I, bi_instr *mux)
+       if (!bi_takes_int_result_type(I->op))
+          return false;
+ 
+-      I->result_type = BI_RESULT_TYPE_I1;
++      result_type = BI_RESULT_TYPE_I1;
+    } else {
+       return false;
+    }
+ 
++   /* The MUX condition may have a non-identity swizzle (e.g. H10 = swap).
++    * Compose that swizzle into the CMP sources so the fused CMP.f1/i1 compares
++    * the right lane pairs.
++    */
++   enum bi_swizzle swizzle = mux->src[2].swizzle;
++   if (swizzle != BI_SWIZZLE_H01) {
++      if (bi_get_opcode_props(I)->size != BI_SIZE_16)
++         return false;
++      /* Check if swizzles are composable */
++      if (swizzle > BI_SWIZZLE_H11)
++         return false;
++
++      I->src[0].swizzle = bi_compose_swizzle_16(swizzle, I->src[0].swizzle);
++      I->src[1].swizzle = bi_compose_swizzle_16(swizzle, I->src[1].swizzle);
++   }
++   I->result_type = result_type;
+    I->dest[0] = mux->dest[0];
++
+    return true;
+ }
+ 
+diff --git a/src/panfrost/compiler/bifrost/bi_ra.c b/src/panfrost/compiler/bifrost/bi_ra.c
+index bf1dcc582e5a8b2c32be26700cd6e1f2b5e16e21..86419e52239e7f7180ddb5ae800ae94a0f14364a 100644
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -711,26 +711,31 @@ bi_tls_ptr(bool hi)
+ bi_instr *
+ bi_load_tl(bi_builder *b, unsigned bits, bi_index dst, unsigned offset)
+ {
++   bi_instr *I;
+    if (b->shader->arch >= 9) {
+       assert(offset < 0x8000);  /* valhall has 16 bit signed offset */
+-      return bi_load_to(b, bits, dst, bi_tls_ptr(false), bi_tls_ptr(true),
+-                        BI_SEG_TL, offset);
++      I = bi_load_to(b, bits, dst, bi_tls_ptr(false), bi_tls_ptr(true),
++                     BI_SEG_TL, offset);
+    } else {
+-      return bi_load_to(b, bits, dst, bi_imm_u32(offset), bi_zero(), BI_SEG_TL,
+-                        0);
++      I = bi_load_to(b, bits, dst, bi_imm_u32(offset), bi_zero(), BI_SEG_TL, 0);
+    }
++   I->mem_access = VA_MEMORY_ACCESS_FORCE;
++
++   return I;
+ }
+ 
+ void
+ bi_store_tl(bi_builder *b, unsigned bits, bi_index src, unsigned offset)
+ {
++   bi_instr *I;
+    if (b->shader->arch >= 9) {
+       assert(offset < 0x8000);  /* valhall has 16 bit signed offset */
+-      bi_store(b, bits, src, bi_tls_ptr(false), bi_tls_ptr(true), BI_SEG_TL,
+-               offset);
++      I = bi_store(b, bits, src, bi_tls_ptr(false), bi_tls_ptr(true), BI_SEG_TL,
++                   offset);
+    } else {
+-      bi_store(b, bits, src, bi_imm_u32(offset), bi_zero(), BI_SEG_TL, 0);
++      I = bi_store(b, bits, src, bi_imm_u32(offset), bi_zero(), BI_SEG_TL, 0);
+    }
++   I->mem_access = VA_MEMORY_ACCESS_FORCE;
+ }
+ 
+ static void
+@@ -798,7 +803,6 @@ bi_spill_register(bi_context *ctx, bi_index index, uint32_t offset,
+             b.cursor = bi_after_instr(I);
+             bi_store_tl(&b, count * 32, src, offset + (extra * 4));
+ 
+-            ctx->spills++;
+             /* Don't disable filling if spill_point is before index. */
+             fill = found_spill_point;
+          }
+@@ -812,7 +816,6 @@ bi_spill_register(bi_context *ctx, bi_index index, uint32_t offset,
+ 
+             bi_instr *ld = bi_load_tl(&b, bits, tmp, offset);
+             ld->no_spill = true;
+-            ctx->fills++;
+          }
+       }
+    }
+@@ -1160,18 +1163,9 @@ bi_out_of_ssa(bi_context *ctx)
+ }
+ 
+ static bool
+-op_is_load_store(enum bi_opcode op)
++op_is_load(enum bi_opcode op)
+ {
+    switch (op) {
+-   case BI_OPCODE_STORE_I8:
+-   case BI_OPCODE_STORE_I16:
+-   case BI_OPCODE_STORE_I24:
+-   case BI_OPCODE_STORE_I32:
+-   case BI_OPCODE_STORE_I48:
+-   case BI_OPCODE_STORE_I64:
+-   case BI_OPCODE_STORE_I96:
+-   case BI_OPCODE_STORE_I128:
+-      return true;
+    case BI_OPCODE_LOAD_I8:
+    case BI_OPCODE_LOAD_I16:
+    case BI_OPCODE_LOAD_I24:
+@@ -1186,7 +1180,25 @@ op_is_load_store(enum bi_opcode op)
+    }
+ }
+ 
+-static uint64_t
++static bool
++op_is_store(enum bi_opcode op)
++{
++   switch (op) {
++   case BI_OPCODE_STORE_I8:
++   case BI_OPCODE_STORE_I16:
++   case BI_OPCODE_STORE_I24:
++   case BI_OPCODE_STORE_I32:
++   case BI_OPCODE_STORE_I48:
++   case BI_OPCODE_STORE_I64:
++   case BI_OPCODE_STORE_I96:
++   case BI_OPCODE_STORE_I128:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static void
+ compute_spill_cost(bi_context *ctx)
+ {
+    void *mctx = ralloc_context(NULL);
+@@ -1206,22 +1218,31 @@ compute_spill_cost(bi_context *ctx)
+       bi_find_loop_blocks(ctx, block, loop_block);
+ 
+       for (uint32_t b = 0; b < ctx->num_blocks; ++b) {
+-         if (BITSET_SET(loop_block, b))
++         if (BITSET_TEST(loop_block, b))
+             block_depth[b] += 1;
+       }
+    }
+ 
++   unsigned spills = 0, fills = 0;
+    uint64_t cost = 0;
+    bi_foreach_block(ctx, block) {
++      uint64_t per_spill_cost = 10 * (block_depth[block->index] + 1);
+       bi_foreach_instr_in_block(block, I) {
+-         if (op_is_load_store(I->op) && I->seg == BI_SEG_TL)
+-            cost += 10 * (block_depth[block->index] + 1);
++         if (op_is_load(I->op) && I->seg == BI_SEG_TL) {
++            fills++;
++            cost += per_spill_cost;
++         } else if (op_is_store(I->op) && I->seg == BI_SEG_TL) {
++            spills++;
++            cost += per_spill_cost;
++         }
+       }
+    }
+ 
+-   ralloc_free(mctx);
++   ctx->spills = spills;
++   ctx->fills = fills;
++   ctx->spill_cost = cost;
+ 
+-   return cost;
++   ralloc_free(mctx);
+ }
+ 
+ void
+@@ -1321,7 +1342,7 @@ bi_register_allocate(bi_context *ctx)
+       }
+    }
+ 
+-   ctx->spill_cost = compute_spill_cost(ctx);
++   compute_spill_cost(ctx);
+ 
+    assert(success);
+    assert(l != NULL);
+diff --git a/src/panfrost/compiler/bifrost/bi_spill_ssa.c b/src/panfrost/compiler/bifrost/bi_spill_ssa.c
+index 201483f076f79981bf9102135fd75af01bc4ccc0..84423dbbaef500b1618601ade893b2174a31fcf3 100644
+--- a/src/panfrost/compiler/bifrost/bi_spill_ssa.c
++++ b/src/panfrost/compiler/bifrost/bi_spill_ssa.c
+@@ -417,7 +417,6 @@ insert_spill(bi_builder *b, struct spill_ctx *ctx, unsigned node)
+ 
+       bi_memmov_to(b, mem, idx);
+ 
+-      b->shader->spills++;
+       /* We only need the extra registers reserved if we actually spilled
+        * instead of just remat.
+        */
+@@ -441,7 +440,6 @@ insert_reload(struct spill_ctx *ctx, bi_block *block, bi_cursor cursor,
+       remat_to(&b, idx, ctx, node);
+    } else {
+       bi_memmov_to(&b, idx, bi_index_as_mem(idx, ctx));
+-      b.shader->fills++;
+    }
+ }
+ 
+diff --git a/src/panfrost/compiler/bifrost/bifrost_compile.c b/src/panfrost/compiler/bifrost/bifrost_compile.c
+index 98b1b8d1e5f788b5fb3a0440b1b77ba337143fa9..a393cc37972671f35e2c7b37d0885e893b67a77e 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost/bifrost_compile.c
+@@ -2114,7 +2114,10 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
+       break;
+ 
+    case nir_intrinsic_shader_clock:
+-      bi_ld_gclk_u64_to(b, dst, BI_SOURCE_CYCLE_COUNTER);
++      bi_ld_gclk_u64_to(b, dst,
++                        nir_intrinsic_memory_scope(instr) == SCOPE_SUBGROUP
++                           ? BI_SOURCE_CYCLE_COUNTER
++                           : BI_SOURCE_SYSTEM_TIMESTAMP);
+       bi_split_def(b, &instr->def);
+       b->shader->info.has_ld_gclk_instr = true;
+       break;
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_merge_flow.c b/src/panfrost/compiler/bifrost/valhall/va_merge_flow.c
+index 3c2525d713a649af838f794c2c73609715653688..0350846902a43760465ab1d205f12738d12f167c 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_merge_flow.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_merge_flow.c
+@@ -111,29 +111,115 @@ union_waits(enum va_flow x, enum va_flow y)
+       return x | y;
+ }
+ 
++static bool
++may_hoist_above_wait(bi_instr *I)
++{
++   if (I->op == BI_OPCODE_NOP || I->flow != VA_FLOW_NONE ||
++       bi_get_opcode_props(I)->message)
++      return false;
++
++   /* This helps to prevent unconditional branch and discard instructions
++    * from being hoisted.
++    */
++   if (I->nr_dests != 1 || I->dest[0].type != BI_INDEX_REGISTER)
++      return false;
++
++   bi_foreach_src(I, s) {
++      if (bi_is_null(I->src[s]))
++         continue;
++
++      if (I->src[s].type != BI_INDEX_CONSTANT && I->src[s].type != BI_INDEX_FAU)
++         return false;
++   }
++
++   return true;
++}
++
++/* A wait can only be merged onto a preceding instruction whose flow is a wait
++ * or none. If there is no such instruction, the wait remains a NOP. To try to
++ * avoid this, we look for another instruction that can be safely hoisted above
++ * the wait, so that the wait can be merged with it.
++ */
++static bi_instr *
++find_hoistable_instr(bi_block *block, bi_instr *nop, uint64_t pending_writes)
++{
++   uint64_t touched = pending_writes;
++
++   bi_foreach_instr_in_block_from(block, I, bi_next_op(nop)) {
++      if (I->op == BI_OPCODE_BLEND)
++         return NULL;
++
++      if (may_hoist_above_wait(I)) {
++         uint64_t dest = (uint64_t)bi_writemask(I, 0) << I->dest[0].value;
++
++         if (!(dest & touched))
++            return I;
++      }
++
++      bi_foreach_dest(I, d) {
++         if (I->dest[d].type == BI_INDEX_REGISTER)
++            touched |= (uint64_t)bi_writemask(I, d) << I->dest[d].value;
++      }
++
++      bi_foreach_src(I, s) {
++         if (I->src[s].type == BI_INDEX_REGISTER) {
++            unsigned pos = I->src[s].offset + I->src[s].value;
++            unsigned count = bi_count_read_registers(I, s);
++            touched |= BITFIELD64_RANGE(pos, count);
++         }
++      }
++   }
++
++   return NULL;
++}
++
+ static void
+ merge_waits(bi_block *block)
+ {
+    /* Most recent instruction with which we can merge, or NULL if none */
+    bi_instr *last_free = NULL;
+ 
++   /* Keep track of registers that may still be written by a previously
++    * issued async instruction.
++    */
++   uint64_t pending_writes = 0;
++
++   for (unsigned i = 0; i < BI_NUM_SLOTS; ++i)
++      pending_writes |= block->scoreboard_in.write[i];
++
+    bi_foreach_instr_in_block_safe(block, I) {
+-      if (last_free != NULL && I->op == BI_OPCODE_NOP &&
+-          va_flow_is_wait_or_none(I->flow)) {
++      if (I->op == BI_OPCODE_NOP && va_flow_is_wait_or_none(I->flow)) {
++         if (last_free == NULL && I->flow != VA_FLOW_NONE) {
++            last_free = find_hoistable_instr(block, I, pending_writes);
+ 
+-         /* Merge waits with compatible instructions */
+-         last_free->flow = union_waits(last_free->flow, I->flow);
+-         bi_remove_instruction(I);
+-         continue;
++            if (last_free != NULL) {
++               bi_remove_instruction(last_free);
++               list_addtail(&last_free->link, &I->link);
++            }
++         }
++
++         if (last_free != NULL) {
++            /* Merge waits with compatible instructions */
++            last_free->flow = union_waits(last_free->flow, I->flow);
++            bi_remove_instruction(I);
++            continue;
++         }
+       }
+ 
+       /* Don't move waits past async instructions, since they might be what
+        * we're waiting for. If we wanted to optimize this case, we could check
+        * the signaled slots.
+        */
+-      if (bi_get_opcode_props(I)->message)
++      if (bi_get_opcode_props(I)->message) {
+          last_free = NULL;
+ 
++         bi_foreach_dest(I, d) {
++            if (I->dest[d].type == BI_INDEX_REGISTER)
++               pending_writes |= (uint64_t)bi_writemask(I, d)
++                                 << I->dest[d].value;
++         }
++      }
++
+       /* We can only merge with instructions whose flow control is a wait.
+        * This includes such an instruction after merging in a wait. It also
+        * includes async instructions.
+diff --git a/src/panfrost/compiler/bifrost/valhall/va_optimize.c b/src/panfrost/compiler/bifrost/valhall/va_optimize.c
+index 617bc329b8d582a96e0ac18dfe47ace52d66bc55..8845f461abfa0103b536561d4d0f20f18c18c96d 100644
+--- a/src/panfrost/compiler/bifrost/valhall/va_optimize.c
++++ b/src/panfrost/compiler/bifrost/valhall/va_optimize.c
+@@ -296,6 +296,10 @@ va_propagate_replicate_wide(bi_context *ctx, bi_instr **lut, bi_instr *I)
+    struct va_opcode_info info = valhall_opcodes[I->op];
+    bool progress = false;
+ 
++   bool variable_srcs = info.nr_srcs == 0;
++   if (variable_srcs)
++      return false;
++
+    bi_foreach_ssa_src(I, s) {
+       if (!info.srcs[s].widen)
+          continue;
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index 8be32f512a888f73c795a5e97478fe3e93c6ba5d..40dc30b0ecc546b9f8687ef3e82534b51f4345e9 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -2439,15 +2439,16 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       nir_shader *nir = info->nir;
+ 
++      bool allow_merging_workgroups = false;
+ #if PAN_ARCH >= 9
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+-      variant->info.cs.allow_merging_workgroups =
++      allow_merging_workgroups =
+          valhall_can_merge_workgroups(nir);
+ 
+       /* With merged workgroups, we need to use different divergence analysis
+        * options to take into account that threads from different workgroups
+        * may be in the same subgroup */
+-      if (variant->info.cs.allow_merging_workgroups) {
++      if (allow_merging_workgroups) {
+          nir->options = pan_get_nir_shader_compiler_options(
+             PAN_ARCH, MESA_SHADER_COMPUTE, true);
+          /* Invalidate the old divergence analysis */
+@@ -2458,7 +2459,7 @@ panvk_compile_shader(struct panvk_device *dev,
+ 
+       panvk_lower_nir(dev, nir, info->set_layout_count, info->set_layouts,
+                       info->robustness, state, &variant->desc_info,
+-                      variant->info.cs.allow_merging_workgroups);
++                      allow_merging_workgroups);
+ 
+       variant->own_bin = true;
+ 
+@@ -2469,6 +2470,7 @@ panvk_compile_shader(struct panvk_device *dev,
+          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
+          return result;
+       }
++      variant->info.cs.allow_merging_workgroups = allow_merging_workgroups;
+       break;
+    }
+ 

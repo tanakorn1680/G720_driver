@@ -1,0 +1,897 @@
+diff --git a/src/panfrost/compiler/pan_nir.h b/src/panfrost/compiler/pan_nir.h
+index ef216b1df015156fecfdce05c145250f39921515..8062e5d3174496cc5420931c494b8e2fbad61c82 100644
+--- a/src/panfrost/compiler/pan_nir.h
++++ b/src/panfrost/compiler/pan_nir.h
+@@ -99,7 +99,8 @@ pan_nir_load_va_buf_size_el(nir_builder *b, nir_def *handle)
+ {
+    nir_def *size = pan_nir_load_va_desc(b, 1, 32, handle, 1 * 4);
+    nir_def *stride = pan_nir_load_va_desc(b, 1, 32, handle, 4 * 4);
+-   return nir_udiv(b, size, stride);
++   nir_def *zero = nir_imm_int(b, 0);
++   return nir_bcsel(b, nir_ieq(b, size, zero), zero, nir_udiv(b, size, stride));
+ }
+ 
+ static inline nir_def *
+diff --git a/src/panfrost/genxml/cs_builder.h b/src/panfrost/genxml/cs_builder.h
+index 93201b5b7115e82e7e4ac73bd1ae8bb6e37d9bfb..c815d87e221fc7ea5b3be32e3dd7a00963222c01 100644
+--- a/src/panfrost/genxml/cs_builder.h
++++ b/src/panfrost/genxml/cs_builder.h
+@@ -2686,11 +2686,9 @@ cs_function_end(struct cs_builder *b,
+ 
+    function->dump_size = BITSET_COUNT(function->dirty.regs) * sizeof(uint32_t);
+ 
+-   /* Make sure the current chunk is able to accommodate the block
+-    * instructions as well as the preamble and postamble.
+-    * Adding 4 instructions (2x wait_slot and the move for the address) as
+-    * the move might actually be translated to two MOVE32 instructions. */
+-   num_instrs += (num_ranges * 2) + 4;
++   /* (preamble + postamble) * (load_addr + wait + store_reg + wait) */
++   if (num_ranges)
++      num_instrs += 2 * (num_ranges + 3);
+ 
+    /* Align things on a cache-line in case the buffer contains more than one
+     * function (64 bytes = 8 instructions). */
+@@ -2699,8 +2697,8 @@ cs_function_end(struct cs_builder *b,
+    if (!cs_reserve_instrs(b, padded_num_instrs))
+       return;
+ 
+-   function->address =
+-      b->cur_chunk.buffer.gpu + (b->cur_chunk.pos * sizeof(uint64_t));
++   const uint32_t start_pos = b->cur_chunk.pos;
++   function->address = b->cur_chunk.buffer.gpu + start_pos * sizeof(uint64_t);
+ 
+    /* Preamble: backup modified registers */
+    if (num_ranges > 0) {
+@@ -2740,6 +2738,8 @@ cs_function_end(struct cs_builder *b,
+       cs_flush_loads(b);
+    }
+ 
++   assert(b->cur_chunk.pos - start_pos == num_instrs);
++
+    /* Fill the rest of the buffer with NOPs. */
+    for (; num_instrs < padded_num_instrs; num_instrs++)
+       cs_nop(b, CS_NOP_TYPE_NOP, 0);
+diff --git a/src/panfrost/lib/pan_desc.c b/src/panfrost/lib/pan_desc.c
+index 2f049270a173dc5692d3aa80e2c012a5d2306873..0503f8fe7e94e3d7cbdf96b43a238cb7e7a5ae94 100644
+--- a/src/panfrost/lib/pan_desc.c
++++ b/src/panfrost/lib/pan_desc.c
+@@ -1174,7 +1174,7 @@ pan_crc_has_empty_tile_elimination(struct pan_crc *crc,
+ #endif
+ 
+ static struct pan_crc
+-pan_get_crc_info(const struct pan_fb_info *fb)
++pan_get_crc_info(const struct pan_fb_info *fb, bool has_zs_crc_ext)
+ {
+    struct pan_crc crc = { .index = -1, };
+    const struct pan_fb_color_attachment *rt;
+@@ -1189,6 +1189,11 @@ pan_get_crc_info(const struct pan_fb_info *fb)
+    if (fb->tile_size < 16 * 16)
+       goto skip;
+ 
++   /* The CRC buffer is described in the ZS/CRC extension. Without one, CRC
++    * can't be enabled and the CRC buffers must be flagged invalid. */
++   if (!has_zs_crc_ext)
++      goto skip;
++
+    crc.index = GENX(pan_select_crc_rt)(fb, fb->tile_size);
+    if (crc.index == -1)
+       goto skip;
+@@ -1233,6 +1238,20 @@ pan_get_crc_info(const struct pan_fb_info *fb)
+    return crc;
+ }
+ 
++/* The caller lays out the descriptors, so it decides whether a ZS/CRC
++ * extension is present. It can't be re-derived here: the CRC RT selection
++ * depends on crc_state->valid, which lives in the resource and can be changed
++ * by another context sharing that resource between the caller's
++ * pan_select_crc_rt() call and ours.
++ */
++static bool
++pan_fbd_has_zs_crc_ext(const struct pan_fb_info *fb,
++                       const struct pan_fbd_descs *out)
++{
++   assert(out->zs_crc || (!fb->zs.view.zs && !fb->zs.view.s));
++   return out->zs_crc != NULL;
++}
++
+ /* Clean tiles must be written back for AFBC buffers (color, z/s) when either
+  * one of the effective tile size dimension is smaller than the superblock
+  * dimension.
+@@ -1352,10 +1371,9 @@ GENX(pan_emit_fbd)(const struct pan_fb_info *fb, unsigned layer_idx,
+ 
+    check_fb_attachments(fb);
+ 
+-   struct pan_crc crc = pan_get_crc_info(fb);
++   const bool has_zs_crc_ext = pan_fbd_has_zs_crc_ext(fb, out);
++   struct pan_crc crc = pan_get_crc_info(fb, has_zs_crc_ext);
+    const struct pan_clean_tile clean_tile = GENX(pan_get_clean_tile_info)(fb);
+-   const bool has_zs_crc_ext = (fb->zs.view.zs || fb->zs.view.s ||
+-      pan_crc_is_enabled(&crc));
+ 
+    if (has_zs_crc_ext) {
+       pan_emit_zs_crc_ext(fb, layer_idx, out->zs_crc, &crc, clean_tile);
+@@ -1380,10 +1398,9 @@ GENX(pan_emit_fbd)(const struct pan_fb_info *fb, unsigned layer_idx,
+    GENX(pan_emit_tls)(tls, pan_section_ptr(out->fbd, FRAMEBUFFER, LOCAL_STORAGE));
+ #endif
+ 
+-   struct pan_crc crc = pan_get_crc_info(fb);
++   const bool has_zs_crc_ext = pan_fbd_has_zs_crc_ext(fb, out);
++   struct pan_crc crc = pan_get_crc_info(fb, has_zs_crc_ext);
+    struct pan_clean_tile clean_tile = GENX(pan_get_clean_tile_info)(fb);
+-   bool has_zs_crc_ext = fb->zs.view.zs || fb->zs.view.s ||
+-      pan_crc_is_enabled(&crc);
+ 
+    pan_section_pack(out->fbd, FRAMEBUFFER, PARAMETERS, cfg) {
+ #if PAN_ARCH >= 6
+diff --git a/src/panfrost/lib/pan_fb.c b/src/panfrost/lib/pan_fb.c
+index cb8e17bcbfdaf26f4dfec43f0125d8c5e1971434..7bc318091ca615d4c4a6ed224219c1bc72ce7ec8 100644
+--- a/src/panfrost/lib/pan_fb.c
++++ b/src/panfrost/lib/pan_fb.c
+@@ -275,7 +275,7 @@ GENX(pan_fill_fb_info)(const struct pan_fb_desc_info *info,
+                        struct pan_fb_info *fbinfo)
+ {
+    struct pan_bbox bbox = { 0, 0, 0, 0 };
+-   if (info->fb->width_px > 0 && info->fb->width_px > 0) {
++   if (info->fb->width_px > 0 && info->fb->height_px > 0) {
+       const struct pan_fb_bbox fb_area_px =
+          pan_fb_bbox_from_xywh(0, 0, info->fb->width_px, info->fb->height_px);
+ 
+diff --git a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+index 7415e2cbc613da5ccd13f7595bc5a76e7f70fac3..4c114aea186a88a77ec3216ad0eb46da6c7f3dbd 100644
+--- a/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
++++ b/src/panfrost/vulkan/csf/panvk_cmd_buffer.h
+@@ -185,6 +185,14 @@ struct panvk_cs_subqueue_context {
+       /* Timestamp queries that need to happen after the current rp. */
+       struct cs_single_link_list ts_chain;
+       struct cs_single_link_list ts_done_chain;
++      /* Fields used to pass layer count information from primary cmdbufs to
++       * secondary cmdbufs. */
++#if PAN_ARCH >= 14
++      uint32_t layer_count;
++#else
++      uint32_t td_count;
++      uint32_t last_td_fullscreen_tiler_flags;
++#endif
+    } render;
+    struct {
+       uint32_t counter;
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+index 3ce44dde88a1db796f5399c6bfdaf78f212e2f33..f1f2239e2f356b79780db4a58f5023a78e76b9f9 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_dispatch.c
+@@ -408,11 +408,13 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+ 
+    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+ 
+-   /* Copy the global TLS pointer to the per-job TSD. */
++   /* Copy the global TLS pointer and size to the per-job TSD. */
+    if (cs->info.tls_size) {
+       cs_move64_to(b, cs_scratch_reg64(b, 0), cmdbuf->state.tls.desc.gpu);
++      cs_load32_to(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
+       cs_load64_to(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
+       cs_move64_to(b, cs_scratch_reg64(b, 0), tsd);
++      cs_store32(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
+       cs_store64(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
+       cs_flush_stores(b);
+    }
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+index 93cb4e8be278902b3e6459b5d1b60965c46aaea5..a4a87cf2ea30d60da343f0633359abfdc7000cf3 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -347,9 +347,11 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
+             emit_vs_attrib(cmdbuf, i, vb_offset,
+                            (struct mali_attribute_packed *)(&descs[i]));
+          } else {
+-            /* Write a NullDescriptor and rely on OOB behavior */
+-            pan_cast_and_pack(&descs[i], NULL_DESCRIPTOR, cfg)
+-               ;
++            /* Write a specialized AttributeDescriptor and rely on OOB behavior */
++            pan_cast_and_pack(&descs[i], ATTRIBUTE, cfg) {
++               cfg.table = 17; /* Invalid table, ensuring OOB access */
++               cfg.format = (MALI_R16F << 12) | MALI_RGB_COMPONENT_ORDER_RGBA;
++            }
+          }
+       }
+ 
+@@ -1818,6 +1820,60 @@ cs_render_desc_ringbuf_move_ptr(struct cs_builder *b, uint32_t size,
+ 
+ static bool get_first_provoking_vertex(struct panvk_cmd_buffer *cmdbuf);
+ 
++/* Write layer count information to the subqueue ctx so that it can be read by
++ * secondary cmdbufs */
++static void
++prepare_layer_count_inherited_ctx(struct panvk_cmd_buffer *cmdbuf)
++{
++   /* If multiview is enabled, then the view mask is included in
++    * VkCommandBufferInheritanceRenderingInfo, so the layer count will be
++    * known at record-time in the secondary cmdbuf */
++   if (cmdbuf->state.gfx.render.view_mask)
++      return;
++
++   struct cs_builder *b =
++      panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
++
++   uint32_t layer_count = cmdbuf->state.gfx.render.layer_count;
++
++#if PAN_ARCH >= 14
++   struct cs_index layer_count_reg = cs_scratch_reg32(b, 0);
++   cs_move32_to(b, layer_count_reg, layer_count);
++   cs_store32(b, layer_count_reg, cs_subqueue_ctx_reg(b),
++              offsetof(struct panvk_cs_subqueue_context, render.layer_count));
++#else
++   uint32_t td_count = DIV_ROUND_UP(layer_count, MAX_LAYERS_PER_TILER_DESC);
++   uint32_t last_td_layers =
++      layer_count - (td_count - 1) * MAX_LAYERS_PER_TILER_DESC;
++   uint32_t last_td_view_mask = BITFIELD_RANGE(0, last_td_layers);
++
++   /* For RUN_FULLSCREEN, HW expects 0 for all flags. Only scissor_array_enable
++    * and the layer selection fields can be set to other values. */
++   struct mali_primitive_flags_packed last_td_tiler_flags = {0};
++   pan_pack(&last_td_tiler_flags, PRIMITIVE_FLAGS, cfg) {
++      /* These default to non-zero */
++      cfg.low_depth_cull = false;
++      cfg.high_depth_cull = false;
++      cfg.view_mask = last_td_view_mask;
++   }
++
++   /* The two fields are adjacent, so we can issue a single * write */
++   STATIC_ASSERT(
++      offsetof(struct panvk_cs_subqueue_context, render.last_td_fullscreen_tiler_flags) ==
++      offsetof(struct panvk_cs_subqueue_context, render.td_count) + 4);
++
++   struct cs_index values = cs_scratch_reg64(b, 0);
++   struct cs_index td_count_reg = cs_extract32(b, values, 0);
++   struct cs_index last_td_tiler_flags_reg = cs_extract32(b, values, 1);
++
++   cs_move32_to(b, td_count_reg, td_count);
++   cs_move32_to(b, last_td_tiler_flags_reg, last_td_tiler_flags.opaque[0]);
++
++   cs_store64(b, values, cs_subqueue_ctx_reg(b),
++              offsetof(struct panvk_cs_subqueue_context, render.td_count));
++#endif
++}
++
+ static VkResult
+ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
+ {
+@@ -2021,6 +2077,8 @@ get_tiler_desc(struct panvk_cmd_buffer *cmdbuf)
+       }
+    }
+ 
++   prepare_layer_count_inherited_ctx(cmdbuf);
++
+    /* Flush all stores to tiler_ctx_addr. */
+    cs_flush_stores(b);
+ 
+@@ -2446,7 +2504,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
+          uint32_t fn_idx = calc_fn_set_fbds_provoking_vertex_idx(cmdbuf);
+          uint32_t fn_stride =
+             dev->draw_ctx->fn_set_fbds_provoking_vertex_stride;
+-         uint32_t fn_addr =
++         uint64_t fn_addr =
+             dev->draw_ctx->fns_bo->addr.dev + fn_idx * fn_stride;
+          cs_move64_to(b, addr_reg, fn_addr);
+          cs_move32_to(b, length_reg, fn_stride);
+@@ -5244,6 +5302,8 @@ launch_indirect_draw_vertex(
+                        shader_remapped_sysval_offset(
+                           vs, sysval_offset(graphics, vs.base_instance)));
+          }
++
++         cs_flush_stores(b);
+       }
+ 
+       /* NIR expects zero-based instance ID, but even if it did have an
+@@ -6018,13 +6078,13 @@ set_run_fullscreen_tiler_flags(struct cs_builder *b, uint32_t layer_index,
+ #endif
+ }
+ 
++/* If layer_count is 0, then reads the layer count dynamically from the
++ * subqueue context and clears all layers. */
+ static void
+ cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
+                    bool ignore_scissor, uint32_t base_layer,
+                    uint32_t layer_count)
+ {
+-   assert(layer_count > 0);
+-
+    const struct cs_tracing_ctx *tracing_ctx =
+       &cmdbuf->state.cs[PANVK_SUBQUEUE_VERTEX_TILER].tracing;
+    struct cs_builder *b =
+@@ -6047,7 +6107,13 @@ cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
+    struct cs_index dcd2_tmp = cs_scratch_reg32(b, 6);
+ #endif
+    struct cs_index scissor_tmp = cs_scratch_reg64(b, 8);
+-   struct cs_index trace_regs = cs_scratch_reg_tuple(b, 12, 4);
++#if PAN_ARCH >= 14
++   struct cs_index layer = cs_scratch_reg32(b, 10);
++#else
++   struct cs_index render_ctx_values = cs_scratch_reg64(b, 10);
++   struct cs_index tiler_ctx_tmp = cs_scratch_reg64(b, 12);
++#endif
++   struct cs_index trace_regs = cs_scratch_reg_tuple(b, 14, 4);
+ 
+    cs_move64_to(b, draw_ptr, dcd);
+ 
+@@ -6113,7 +6179,82 @@ cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
+    assert(layer_count <= render_layer_count - base_layer ||
+           render_layer_count == 0);
+ 
+-   if (render_view_mask) {
++   if (layer_count == 0) {
++      assert(base_layer == 0);
++
++#if PAN_ARCH >= 14
++      cs_load32_to(b, layer, cs_subqueue_ctx_reg(b),
++                   offsetof(struct panvk_cs_subqueue_context,
++                            render.layer_count));
++
++      /* view_mask is always 0, so we can set TILER_FLAGS2 outside of the
++       * loop */
++      struct mali_primitive_flags_2_packed tiler_flags_2;
++      pan_pack(&tiler_flags_2, PRIMITIVE_FLAGS_2, cfg) {
++         cfg.view_mask = 0;
++      }
++      cs_update_vt_ctx(b) {
++         cs_move32_to(b, cs_sr_reg32(b, IDVS, TILER_FLAGS2),
++                      tiler_flags_2.opaque[0]);
++      }
++
++      cs_while(b, MALI_CS_CONDITION_GREATER, layer) {
++         cs_add_imm32(b, layer, layer, -1);
++
++         /* Dynamic set_run_fullscreen_tiler_flags(b, layer, 0)
++          *
++          * The only field that needs to be set in TILER_FLAGS is layer_index,
++          * bits 24 to 32 */
++         cs_update_vt_ctx(b) {
++            cs_lshift_imm32(b, cs_sr_reg32(b, IDVS, TILER_FLAGS), layer, 24);
++         }
++
++         cs_trace_run_fullscreen(b, tracing_ctx, trace_regs, 0, draw_ptr);
++      }
++#else
++      struct cs_index tiler_ctx_addr = cs_sr_reg64(b, IDVS, TILER_CTX);
++
++      /* The two fields we want to read are adjacent, so we can issue a single
++       * read */
++      STATIC_ASSERT(
++         offsetof(struct panvk_cs_subqueue_context, render.last_td_fullscreen_tiler_flags) ==
++         offsetof(struct panvk_cs_subqueue_context, render.td_count) + 4);
++      struct cs_index td_count = cs_extract32(b, render_ctx_values, 0);
++      struct cs_index last_td_tiler_flags =
++         cs_extract32(b, render_ctx_values, 1);
++
++      cs_load64_to(b, render_ctx_values, cs_subqueue_ctx_reg(b),
++                   offsetof(struct panvk_cs_subqueue_context, render.td_count));
++
++      cs_add_imm64(b, tiler_ctx_tmp, tiler_ctx_addr, 0);
++
++      set_run_fullscreen_tiler_flags(b, MAX_LAYERS_PER_TILER_DESC, 0);
++
++      cs_while(b, MALI_CS_CONDITION_GREATER, td_count) {
++         cs_add_imm32(b, td_count, td_count, -1);
++
++         cs_if(b, MALI_CS_CONDITION_EQUAL, td_count) {
++            /* Last TD gets alternate tiler flags which may have a partial
++             * view mask */
++            cs_update_vt_ctx(b) {
++                cs_add_imm32(b, cs_sr_reg32(b, IDVS, TILER_FLAGS),
++                            last_td_tiler_flags, 0);
++            }
++         }
++
++         cs_trace_run_fullscreen(b, tracing_ctx, trace_regs, 0, draw_ptr);
++
++         cs_update_vt_ctx(b) {
++            cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_addr,
++                         pan_size(TILER_CONTEXT));
++         }
++      }
++
++      cs_update_vt_ctx(b) {
++        cs_add_imm64(b, tiler_ctx_addr, tiler_ctx_tmp, 0);
++      }
++#endif
++   } else if (render_view_mask) {
+       /* Multiview always fits inside a single tiler context */
+       uint32_t view_mask =
+          BITFIELD_RANGE(base_layer, layer_count) & render_view_mask;
+@@ -6188,7 +6329,9 @@ cmd_run_fullscreen(struct panvk_cmd_buffer *cmdbuf, uint64_t dcd,
+ void
+ panvk_per_arch(cmd_fb_barrier)(struct panvk_cmd_buffer *cmdbuf)
+ {
+-   if (cmdbuf->state.gfx.render.layer_count == 0)
++   /* For inherited secondary cmdbufs, we fetch the layer count dynamically */
++   if (cmdbuf->state.gfx.render.layer_count == 0 &&
++       !inherits_render_ctx(cmdbuf))
+       return;
+ 
+    struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
+index a3be517693c1df90c239e153fb524e02c09c84f8..5dabf3fe823ea4ae295792823a499bdbe6cc7ed4 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_precomp.c
+@@ -64,11 +64,13 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
+    const struct cs_tracing_ctx *tracing_ctx =
+       &cmdbuf->state.cs[PANVK_SUBQUEUE_COMPUTE].tracing;
+ 
+-   /* Copy the global TLS pointer to the per-job TSD. */
++   /* Copy the global TLS pointer and size to the per-job TSD. */
+    if (shader->info.tls_size) {
+       cs_move64_to(b, cs_scratch_reg64(b, 0), cmdbuf->state.tls.desc.gpu);
++      cs_load32_to(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
+       cs_load64_to(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
+       cs_move64_to(b, cs_scratch_reg64(b, 0), tsd);
++      cs_store32(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
+       cs_store64(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
+       cs_flush_stores(b);
+    }
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+index 2d95816e729078ef45e619e86903a2a20b0e22e0..1a9251f3fdab9ccdfa52d95bc219e234f9b62a61 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_exception_handler.c
+@@ -202,6 +202,7 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+ 
+          copy_fbd(&b, has_zs_ext, rt_count, current_fbd_ptr_reg, ir_descs_ptr,
+                   scratch_fbd_ptr_reg);
++         cs_flush_stores(&b);
+ 
+ #if PAN_ARCH >= 14
+          /* Emit the scratch fbd layer state. */
+@@ -278,6 +279,7 @@ generate_tiler_oom_handler(struct panvk_device *dev,
+ 
+       /* We need to flush the texture caches so future preloads see the new
+        * content. */
++      cs_move32_to(&b, flush_id, 0);
+       cs_flush_caches(&b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
+                       MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
+                       cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index c5c88d5f7ffd2d6f6d7518636b8b372ec01d09a0..912296ff7ba1c7b1a80fd500208ae00002297dfc 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -2450,7 +2450,7 @@ panvk_queue_submit_init(struct panvk_queue_submit *submit,
+    submit->force_sync = PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC);
+ }
+ 
+-static void
++static VkResult
+ panvk_queue_submit_init_storage(
+    struct panvk_queue_submit *submit, const struct vk_queue_submit *vk_submit,
+    struct panvk_queue_submit_stack_storage *stack_storage)
+@@ -2570,10 +2570,15 @@ panvk_queue_submit_init_storage(
+       submit->qsubmit_count <= ARRAY_SIZE(stack_storage->qsubmits)
+          ? stack_storage->qsubmits
+          : malloc(sizeof(*submit->qsubmits) * submit->qsubmit_count);
++   if (!submit->qsubmits)
++      return panvk_error(submit->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
+    submit->wait_ops = syncop_count <= ARRAY_SIZE(stack_storage->syncops)
+                          ? stack_storage->syncops
+                          : malloc(sizeof(*submit->wait_ops) * syncop_count);
++   if (!submit->wait_ops)
++      return panvk_error(submit->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
+    submit->signal_ops = submit->wait_ops + vk_submit->wait_count;
+ 
+    /* reset so that we can initialize submit->qsubmits incrementally */
+@@ -2583,7 +2588,11 @@ panvk_queue_submit_init_storage(
+       submit->utrace.data_storage =
+          malloc(sizeof(*submit->utrace.data_storage) *
+                 util_bitcount(submit->utrace.queue_mask));
++      if (!submit->utrace.data_storage)
++         return panvk_error(submit->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
++
++   return VK_SUCCESS;
+ }
+ 
+ static void
+@@ -3327,7 +3336,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
+    }
+ 
+    panvk_queue_submit_init(&submit, vk_queue);
+-   panvk_queue_submit_init_storage(&submit, vk_submit, &stack_storage);
++   result = panvk_queue_submit_init_storage(&submit, vk_submit, &stack_storage);
++   if (result != VK_SUCCESS)
++      goto out;
+    panvk_queue_submit_init_utrace(&submit, vk_submit);
+    panvk_queue_submit_init_req_resource(&submit);
+    panvk_queue_submit_init_waits(&submit, vk_submit);
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index 7148013fedea81f29979ab87ae068a448a392838..64bd606bd97a9734d7088b75d00964d83aa35076 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -380,8 +380,8 @@ PFN_vkVoidFunction
+ panvk_GetInstanceProcAddr(VkInstance _instance, const char *pName)
+ {
+    VK_FROM_HANDLE(panvk_instance, instance, _instance);
+-   return vk_instance_get_proc_addr(&instance->vk, &panvk_instance_entrypoints,
+-                                    pName);
++   return vk_instance_get_proc_addr(instance ? &instance->vk : NULL,
++                                    &panvk_instance_entrypoints, pName);
+ }
+ 
+ /* The loader wants us to expose a second GetInstanceProcAddr function
+diff --git a/src/panfrost/vulkan/panvk_shader.h b/src/panfrost/vulkan/panvk_shader.h
+index 963601351b4281e8750516beab4c99a643fe7b32..8cf91c38f2f4e5163b898ba6dae18b21199804a3 100644
+--- a/src/panfrost/vulkan/panvk_shader.h
++++ b/src/panfrost/vulkan/panvk_shader.h
+@@ -641,13 +641,15 @@ panvk_shader_variant_get_dev_addr(const struct panvk_shader_variant *shader)
+ }
+ 
+ #define panvk_shader_foreach_variant(__shader, __var)                          \
+-   for (struct panvk_shader_variant *__var = (__shader)->variants;             \
++   for (struct panvk_shader_variant *__var = (__shader) ?                      \
++                                             (__shader)->variants : NULL;      \
+         (__shader) && __var < (__shader)->variants +                           \
+                    panvk_shader_num_variants((__shader)->vk.stage);            \
+         ++__var)
+ 
+ #define panvk_shader_foreach_variant_const(__shader, __var)                    \
+-   for (const struct panvk_shader_variant *__var = (__shader)->variants;       \
++   for (const struct panvk_shader_variant *__var = (__shader) ?                \
++                                                   (__shader)->variants : NULL;\
+         (__shader) && __var < (__shader)->variants +                           \
+                    panvk_shader_num_variants((__shader)->vk.stage);            \
+         ++__var)
+diff --git a/src/panfrost/vulkan/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+index 039c3e31936cbc3649900971b1f2c4e402d063b8..99e5b3e5e2619675bce4abc53ebb83a7c91db41b 100644
+--- a/src/panfrost/vulkan/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/panvk_vX_cmd_draw.c
+@@ -492,12 +492,12 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
+       }
+ 
+       if (z_resolve.mode != VK_RESOLVE_MODE_NONE) {
++         render->z_pview.resolve = get_z_pan_image_view(z_resolve.dst_iview);
+          const struct pan_image *z_resolve_pimage =
+-            pan_image_view_get_zs_plane(&z_resolve.dst_iview->pview).image;
++            pan_image_view_get_zs_plane(&render->z_pview.resolve).image;
+ 
+          if ((z_ms2ss || z_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE) &&
+              !avoid_direct_resolve_to(z_resolve_pimage)) {
+-            render->z_pview.resolve = get_z_pan_image_view(z_resolve.dst_iview);
+             render->fb.resolve.z = (struct pan_fb_resolve_target) {
+                .in_bounds = {
+                   .resolve = PAN_FB_RESOLVE_Z,
+@@ -519,12 +519,12 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
+       }
+ 
+       if (s_resolve.mode != VK_RESOLVE_MODE_NONE) {
++         render->s_pview.resolve = get_s_pan_image_view(s_resolve.dst_iview);
+          const struct pan_image *s_resolve_pimage =
+-            pan_image_view_get_s_plane(&s_resolve.dst_iview->pview).image;
++            pan_image_view_get_s_plane(&render->s_pview.resolve).image;
+ 
+          if ((s_ms2ss || s_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE) &&
+              !avoid_direct_resolve_to(s_resolve_pimage)) {
+-            render->s_pview.resolve = get_s_pan_image_view(s_resolve.dst_iview);
+             render->fb.resolve.s = (struct pan_fb_resolve_target) {
+                .in_bounds = {
+                   .resolve = PAN_FB_RESOLVE_S,
+diff --git a/src/panfrost/vulkan/panvk_vX_descriptor_set.c b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+index 4df1003051ee3c4e7a3d54d9bb2f81a6dd029f83..bd026c1182e67a233afdce4ccafaf9a0985f844b 100644
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set.c
+@@ -272,8 +272,76 @@ static void
+ write_iub(struct panvk_descriptor_set *set, uint32_t binding,
+           uint32_t dst_offset, uint32_t count, const void *data)
+ {
+-   /* First slot is the actual buffer descriptor. */
+-   write_desc_data(set, binding, 1, NO_SUBDESC, dst_offset, data, count);
++   /* note: an application can issue writes spanning multiple IUBs.
++    * double note: the write doesn't even have to touch the target binding!
++    * it can instead directly offset into later IUBs! nice one, Vulkan.. */
++   uint32_t offset = dst_offset;
++   while (count) {
++      const struct panvk_descriptor_set_binding_layout *binding_layout =
++         &set->layout->bindings[binding];
++      /* this "desc_count" is in bytes */
++      const uint32_t binding_size = binding_layout->desc_count;
++
++      /* handle skips and zero sized bindings */
++      if (offset >= binding_size) {
++         offset -= binding_size;
++         binding += 1;
++         continue;
++      }
++      /* stop writing when overflowing to another non-zero descriptor type. */
++      if (binding_layout->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
++         break;
++
++      const uint32_t copy_size = MIN2(count, binding_size - offset);
++
++      /* First slot is the actual buffer descriptor. */
++      write_desc_data(set, binding, 1, NO_SUBDESC, offset, data, copy_size);
++
++      data += copy_size;
++      offset = 0;
++      count -= copy_size;
++      binding += 1;
++   }
++}
++
++static void
++copy_iub(const VkCopyDescriptorSet *copy)
++{
++   /* much like in write_iub, we need to be careful here by skipping the
++    * internal buffer descriptors. a copy can span multiple, completely
++    * different src and dst IUB layouts with different offsets for each. */
++   VK_FROM_HANDLE(panvk_descriptor_set, src_set, copy->srcSet);
++   VK_FROM_HANDLE(panvk_descriptor_set, dst_set, copy->dstSet);
++   uint32_t src_copy_size = copy->descriptorCount;
++   uint32_t src_binding = copy->srcBinding;
++   uint32_t src_offset = copy->srcArrayElement;
++   uint32_t dst_offset = copy->dstArrayElement;
++   while (src_copy_size) {
++      const struct panvk_descriptor_set_binding_layout *src_binding_layout =
++         &src_set->layout->bindings[src_binding];
++      /* this "desc_count" is in bytes */
++      const uint32_t src_binding_size = src_binding_layout->desc_count;
++
++      /* handle skips and zero sized bindings */
++      if (src_offset >= src_binding_size) {
++         src_offset -= src_binding_size;
++         src_binding += 1;
++         continue;
++      }
++      assert(src_binding_layout->type ==
++             VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
++      const uint32_t copy_size =
++         MIN2(src_copy_size, src_binding_size - src_offset);
++
++      const void *src = get_desc_slot_ptr(src_set, src_binding, 1, NO_SUBDESC);
++      src += src_offset;
++      write_iub(dst_set, copy->dstBinding, dst_offset, copy_size, src);
++
++      dst_offset += copy_size;
++      src_offset = 0;
++      src_copy_size -= copy_size;
++      src_binding += 1;
++   }
+ }
+ 
+ static void
+@@ -485,8 +553,8 @@ panvk_init_iub(struct panvk_descriptor_set *set, uint32_t binding,
+       panvk_get_desc_index(binding_layout, 1, NO_SUBDESC) *
+       PANVK_DESCRIPTOR_SIZE;
+    uint64_t iub_data_dev = set->descs.dev + iub_data_offset;
+-   uint32_t iub_desc_count = has_variable_count ?
+-      panvk_get_iub_desc_count(variable_count) : binding_layout->desc_count;
++   uint32_t iub_desc_count = panvk_get_iub_desc_count(
++      has_variable_count ? variable_count : binding_layout->desc_count);
+    uint32_t iub_size_dev = panvk_get_iub_size(iub_desc_count);
+ 
+ #if PAN_ARCH < 9
+@@ -527,7 +595,8 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
+           !vk_descriptor_type_is_dynamic(layout->bindings[last_binding].type)) {
+          if (layout->bindings[last_binding].type ==
+              VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+-            num_descs -= layout->bindings[last_binding].desc_count;
++            num_descs -= panvk_get_iub_desc_count(
++               layout->bindings[last_binding].desc_count);
+             num_descs += panvk_get_iub_desc_count(variable_count);
+          } else {
+             uint32_t desc_stride =
+@@ -758,8 +827,27 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
+    assert(dst_binding_layout->type == src_binding_layout->type || src_mutable || dst_mutable);
+ 
+    switch (src_binding_layout->type) {
+-   case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++      for (uint32_t i = 0; i < copy->descriptorCount; i++) {
++         const void *src = get_desc_slot_ptr(
++            src_set, copy->srcBinding, copy->srcArrayElement + i, NO_SUBDESC);
++         /* we're not supposed to copy immutable samplers over. with those, we
++          * just copy the texture descriptors. no immutable? no ycbcr, no
++          * problem! just copy 2 descriptors. */
++         uint32_t copy_size = 2 * PANVK_DESCRIPTOR_SIZE;
++         if (dst_binding_layout->immutable_samplers) {
++            struct panvk_sampler *sampler =
++               dst_binding_layout->immutable_samplers[copy->dstArrayElement + i];
++            copy_size =
++               panvk_image_get_tex_count(PAN_ARCH, sampler->vk.format) *
++               PANVK_DESCRIPTOR_SIZE;
++         }
++         write_desc_data(dst_set, copy->dstBinding, copy->dstArrayElement + i,
++                         NO_SUBDESC, 0, src, copy_size);
++      }
++      break;
++   /* these are all single-descriptor descriptors. */
++   case VK_DESCRIPTOR_TYPE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+@@ -769,13 +857,10 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
+    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+       for (uint32_t i = 0; i < copy->descriptorCount; i++) {
+-         const void *src = get_desc_slot_ptr(src_set, copy->srcBinding,
+-                                             copy->srcArrayElement + i,
+-                                             NO_SUBDESC);
+-         const size_t copy_size =
+-            PANVK_DESCRIPTOR_SIZE * panvk_get_desc_stride(src_binding_layout);
++         const void *src = get_desc_slot_ptr(
++            src_set, copy->srcBinding, copy->srcArrayElement + i, NO_SUBDESC);
+          write_desc_data(dst_set, copy->dstBinding, copy->dstArrayElement + i,
+-                         NO_SUBDESC, 0, src, copy_size);
++                         NO_SUBDESC, 0, src, PANVK_DESCRIPTOR_SIZE);
+       }
+       break;
+ 
+@@ -794,11 +879,7 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
+    }
+ 
+    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK: {
+-      const void *src =
+-         get_desc_slot_ptr(src_set, copy->srcBinding, 0, NO_SUBDESC);
+-      src += PANVK_DESCRIPTOR_SIZE + copy->srcArrayElement;
+-      write_iub(dst_set, copy->dstBinding, copy->dstArrayElement,
+-                copy->descriptorCount, src);
++      copy_iub(copy);
+       break;
+    }
+ 
+diff --git a/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c b/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
+index ecd1b3cf4987c6ce9706cb29e354f041afd3f668..0ece39bbec0299ce80646ed1871bbb4cb6b58c56 100644
+--- a/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
++++ b/src/panfrost/vulkan/panvk_vX_descriptor_set_layout.c
+@@ -165,12 +165,7 @@ panvk_per_arch(CreateDescriptorSetLayout)(
+          binding_layout->flags = sorted_binding_flags[i];
+       }
+ 
+-      if (binding_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+-         binding_layout->desc_count =
+-            panvk_get_iub_desc_count(binding->descriptorCount);
+-      } else {
+-         binding_layout->desc_count = binding->descriptorCount;
+-      }
++      binding_layout->desc_count = binding->descriptorCount;
+ 
+       if (is_texture(binding_layout->type))
+          binding_layout->textures_per_desc = 1;
+@@ -195,8 +190,11 @@ panvk_per_arch(CreateDescriptorSetLayout)(
+          dyn_buf_idx += binding_layout->desc_count;
+       } else {
+          binding_layout->desc_idx = desc_idx;
+-         desc_idx += panvk_get_desc_stride(binding_layout) *
+-                     binding_layout->desc_count;
++         if (binding_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
++            desc_idx += panvk_get_iub_desc_count(binding_layout->desc_count);
++         else
++            desc_idx += panvk_get_desc_stride(binding_layout) *
++                        binding_layout->desc_count;
+       }
+    }
+ 
+@@ -232,10 +230,13 @@ panvk_per_arch(CreateDescriptorSetLayout)(
+                layout->bindings[b].immutable_samplers[i];
+ 
+             /* We zalloc the object, so it's safe to hash the whole thing */
+-            if (sampler != NULL && sampler->vk.ycbcr_conversion != NULL)
++            if (sampler != NULL && sampler->vk.ycbcr_conversion != NULL) {
+                _mesa_blake3_update(&hash_ctx,
+                                    &sampler->vk.ycbcr_conversion->state,
+                                    sizeof(sampler->vk.ycbcr_conversion->state));
++               _mesa_blake3_update(&hash_ctx, &sampler->desc_count,
++                                   sizeof(sampler->desc_count));
++            }
+          }
+       }
+    }
+diff --git a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
+index 1fd78a3de65a588629326793896fffcc50e5d1c6..9b3d3a1f9cb75536614b1cd5f2cb75170e237c70 100644
+--- a/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
++++ b/src/panfrost/vulkan/panvk_vX_nir_lower_descriptors.c
+@@ -302,7 +302,11 @@ build_res_index(nir_builder *b, uint32_t set, uint32_t binding,
+       get_set_layout(set, ctx);
+    const struct panvk_descriptor_set_binding_layout *bind_layout =
+       &set_layout->bindings[binding];
+-   uint32_t array_size = bind_layout->desc_count;
++   /* note: IUB uses desc_count to represent the size, not arrays. */
++   uint32_t array_size =
++      bind_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
++         ? 1
++         : bind_layout->desc_count;
+    nir_address_format addr_fmt = addr_format_for_type(bind_layout->type, ctx);
+    uint32_t desc_idx = shader_desc_idx(set, binding, NO_SUBDESC, ctx);
+ 
+@@ -1064,8 +1068,13 @@ record_binding(struct lower_desc_ctx *ctx, unsigned set, unsigned binding,
+    };
+    uint32_t *entry = _mesa_hash_table_u64_search(ctx->ht, src.ht_key);
+    uint32_t old_desc_count = (uintptr_t)entry;
++   /* with an IUB, we only need to copy the buffer descriptor. */
++   const uint32_t binding_desc_count =
++      binding_layout->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
++         ? 1
++         : binding_layout->desc_count;
+    uint32_t new_desc_count =
+-      max_idx == UINT32_MAX ? binding_layout->desc_count : max_idx + 1;
++      max_idx == UINT32_MAX ? binding_desc_count : max_idx + 1;
+ 
+    assert(new_desc_count <= binding_layout->desc_count);
+ 
+@@ -1351,20 +1360,23 @@ upload_shader_desc_info(struct panvk_device *dev,
+    assert(lower_info->dyn_ubos.count <=
+           ARRAY_SIZE(desc_info->dyn_ubos.map));
+    desc_info->dyn_ubos.count = lower_info->dyn_ubos.count;
+-   memcpy(desc_info->dyn_ubos.map, lower_info->dyn_ubos.map,
+-          lower_info->dyn_ubos.count * sizeof(*desc_info->dyn_ubos.map));
++   if (lower_info->dyn_ubos.count != 0)
++      memcpy(desc_info->dyn_ubos.map, lower_info->dyn_ubos.map,
++             lower_info->dyn_ubos.count * sizeof(*desc_info->dyn_ubos.map));
+    assert(lower_info->dyn_ssbos.count <=
+           ARRAY_SIZE(desc_info->dyn_ssbos.map));
+    desc_info->dyn_ssbos.count = lower_info->dyn_ssbos.count;
+-   memcpy(
+-      desc_info->dyn_ssbos.map, lower_info->dyn_ssbos.map,
+-      lower_info->dyn_ssbos.count * sizeof(*desc_info->dyn_ssbos.map));
++   if (lower_info->dyn_ssbos.count != 0)
++      memcpy(
++         desc_info->dyn_ssbos.map, lower_info->dyn_ssbos.map,
++         lower_info->dyn_ssbos.count * sizeof(*desc_info->dyn_ssbos.map));
+ #else
+    assert(lower_info->dyn_bufs.count <=
+           ARRAY_SIZE(desc_info->dyn_bufs.map));
+    desc_info->dyn_bufs.count = lower_info->dyn_bufs.count;
+-   memcpy(desc_info->dyn_bufs.map, lower_info->dyn_bufs.map,
+-          lower_info->dyn_bufs.count * sizeof(*desc_info->dyn_bufs.map));
++   if (lower_info->dyn_bufs.count != 0)
++      memcpy(desc_info->dyn_bufs.map, lower_info->dyn_bufs.map,
++             lower_info->dyn_bufs.count * sizeof(*desc_info->dyn_bufs.map));
+ #endif
+ 
+    desc_info->used_set_mask = lower_info->used_set_mask;
+diff --git a/src/panfrost/vulkan/panvk_vX_shader.c b/src/panfrost/vulkan/panvk_vX_shader.c
+index ec4df409ddb11b972f380619674c74c783fffaa7..8be32f512a888f73c795a5e97478fe3e93c6ba5d 100644
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -1082,7 +1082,11 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
+        * then let nir_opt_non_uniform_access figure out which ones can really
+        * be nonuniform based on divergence analysis */
+       NIR_PASS(_, nir, nir_shader_instructions_pass,
+-               mark_all_access_non_uniform, nir_metadata_all, NULL);
++               mark_all_access_non_uniform,
++               nir_metadata_control_flow |
++                  nir_metadata_live_defs |
++                  nir_metadata_instr_index,
++               NULL);
+    }
+ #endif
+ 
+@@ -2651,10 +2655,16 @@ shader_desc_info_deserialize(struct panvk_device *dev,
+ 
+ #if PAN_ARCH < 9
+    shader->desc_info.dyn_ubos.count = blob_read_uint32(blob);
++   if (shader->desc_info.dyn_ubos.count >
++       ARRAY_SIZE(shader->desc_info.dyn_ubos.map))
++      return panvk_error(shader, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+    blob_copy_bytes(blob, shader->desc_info.dyn_ubos.map,
+                    sizeof(*shader->desc_info.dyn_ubos.map) *
+                       shader->desc_info.dyn_ubos.count);
+    shader->desc_info.dyn_ssbos.count = blob_read_uint32(blob);
++   if (shader->desc_info.dyn_ssbos.count >
++       ARRAY_SIZE(shader->desc_info.dyn_ssbos.map))
++      return panvk_error(shader, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+    blob_copy_bytes(blob, shader->desc_info.dyn_ssbos.map,
+                    sizeof(*shader->desc_info.dyn_ssbos.map) *
+                       shader->desc_info.dyn_ssbos.count);
+@@ -2662,6 +2672,8 @@ shader_desc_info_deserialize(struct panvk_device *dev,
+    uint32_t others_count = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(shader->desc_info.others.count); i++) {
+       shader->desc_info.others.count[i] = blob_read_uint32(blob);
++      if (shader->desc_info.others.count[i] > UINT32_MAX - others_count)
++         return panvk_error(shader, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+       others_count += shader->desc_info.others.count[i];
+    }
+ 
+@@ -2682,6 +2694,9 @@ shader_desc_info_deserialize(struct panvk_device *dev,
+    }
+ #else
+    shader->desc_info.dyn_bufs.count = blob_read_uint32(blob);
++   if (shader->desc_info.dyn_bufs.count >
++       ARRAY_SIZE(shader->desc_info.dyn_bufs.map))
++      return panvk_error(shader, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+    blob_copy_bytes(blob, shader->desc_info.dyn_bufs.map,
+                    sizeof(*shader->desc_info.dyn_bufs.map) *
+                       shader->desc_info.dyn_bufs.count);
