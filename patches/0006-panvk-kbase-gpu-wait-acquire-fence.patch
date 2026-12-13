@@ -1,0 +1,315 @@
+panvk/kbase: GPU-side wait for the Android acquire fence
+
+The submit thread used to block in poll() on the imported acquire
+sync_file until the compositor released the buffer.  Now a KCPU queue
+waits for the fence (FENCE_WAIT) and then stores a unique increasing
+value into a CSF event cell (CQS_SET_OPERATION); the GPU queue waits for
+that cell with the same SYNC wait already used for queue-internal waits.
+The CPU is free to record and submit while the fence is pending.
+
+Fallback: if the fence is not an imported sync_file, is already signaled,
+the KCPU queue cannot be created, or the wait set is too large, the old
+CPU wait is used unchanged.  PANVK_KBASE_GPU_ACQUIRE_WAIT=false disables it.
+
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
+--- a/src/panfrost/lib/kmod/kbase_kmod.h
++++ b/src/panfrost/lib/kmod/kbase_kmod.h
+@@ -84,6 +84,15 @@
+ int kbase_kmod_csf_export_signaled_sync_file(struct pan_kmod_dev *dev,
+                                              int *sync_file);
+ 
++/* Make a KCPU queue wait for SYNC_FILE and then store the 64-bit VALUE into
++ * the 16-byte-aligned CSF event cell at CELL_ADDR, so that a GPU SYNC wait on
++ * the cell can depend on the fence without the CPU blocking.  The caller
++ * keeps ownership of SYNC_FILE.  Returns 0 on success and -1 (errno set) when
++ * unavailable, so callers can fall back to waiting on the CPU. */
++int kbase_kmod_csf_import_sync_file_to_cqs(struct pan_kmod_dev *dev,
++                                           int sync_file, uint64_t cell_addr,
++                                           uint64_t value);
++
+ /* Report whether this kbase context has seen a queue-group error.  The error
+  * state is latched while completion waits consume the notification stream. */
+ bool kbase_kmod_csf_has_error(const struct pan_kmod_dev *dev);
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1017,6 +1019,117 @@
+    return 0;
+ }
+ 
++int
++kbase_kmod_csf_import_sync_file_to_cqs(struct pan_kmod_dev *dev, int sync_file,
++                                       uint64_t cell_addr, uint64_t value)
++{
++   struct kbase_kmod_dev *kbase_dev =
++      container_of(dev, struct kbase_kmod_dev, base);
++
++   if (!kbase_dev->is_csf || sync_file < 0 || (cell_addr & 15)) {
++      errno = EINVAL;
++      return -1;
++   }
++
++   struct kbase_kmod_sync_export *token = calloc(1, sizeof(*token));
++   if (!token) {
++      errno = ENOMEM;
++      return -1;
++   }
++
++   struct base_fence wait_fence = {
++      .basep = {
++         .fd = sync_file,
++         .stream_fd = -1,
++      },
++   };
++   struct base_fence signal_fence = {
++      .basep = {
++         .fd = -1,
++         .stream_fd = -1,
++      },
++   };
++   struct base_cqs_set_operation_info set = {
++      .addr = cell_addr,
++      .val = value,
++      .operation = BASEP_CQS_SET_OPERATION_SET,
++      .data_type = BASEP_CQS_DATA_TYPE_U64,
++   };
++   struct base_kcpu_command cmds[3] = {
++      {
++         .type = BASE_KCPU_COMMAND_TYPE_FENCE_WAIT,
++         .info.fence = {
++            .fence = (uintptr_t)&wait_fence,
++         },
++      },
++      {
++         .type = BASE_KCPU_COMMAND_TYPE_CQS_SET_OPERATION,
++         .info.cqs_set_operation = {
++            .objs = (uintptr_t)&set,
++            .nr_objs = 1,
++         },
++      },
++      {
++         .type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL,
++         .info.fence = {
++            .fence = (uintptr_t)&signal_fence,
++         },
++      },
++   };
++
++   simple_mtx_lock(&kbase_dev->sync_exports.lock);
++   kbase_sync_export_reap_locked(kbase_dev);
++
++   struct kbase_ioctl_kcpu_queue_new create = {0};
++   if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_CREATE, &create)) {
++      int err = errno;
++      simple_mtx_unlock(&kbase_dev->sync_exports.lock);
++      free(token);
++      errno = err;
++      return -1;
++   }
++
++   token->id = create.id;
++   token->tracker_fd = -1;
++
++   /* Shipping kbase implementations take exactly one command per enqueue. */
++   for (uint32_t i = 0; i < ARRAY_SIZE(cmds); i++) {
++      struct kbase_ioctl_kcpu_queue_enqueue enqueue = {
++         .addr = (uintptr_t)&cmds[i],
++         .nr_commands = 1,
++         .id = create.id,
++      };
++
++      if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enqueue)) {
++         int err = errno ? errno : EIO;
++         kbase_sync_export_delete_queue(kbase_dev, create.id);
++         simple_mtx_unlock(&kbase_dev->sync_exports.lock);
++         free(token);
++         errno = err;
++         return -1;
++      }
++   }
++
++   if (signal_fence.basep.fd < 0) {
++      kbase_sync_export_delete_queue(kbase_dev, create.id);
++      simple_mtx_unlock(&kbase_dev->sync_exports.lock);
++      free(token);
++      errno = EIO;
++      return -1;
++   }
++
++   /* The tracker fence signals once the CQS cell has been written; the queue
++    * is deleted by kbase_sync_export_reap_locked() after that. */
++   token->tracker_fd = signal_fence.basep.fd;
++   token->next = kbase_dev->sync_exports.head;
++   kbase_dev->sync_exports.head = token;
++   simple_mtx_unlock(&kbase_dev->sync_exports.lock);
++
++   mesa_logd("kbase: acquire fence %d -> CQS cell 0x%" PRIx64 " = %" PRIu64
++             " (queue %u)", sync_file, cell_addr, value, create.id);
++   return 0;
++}
++
+ int
+ kbase_kmod_csf_export_sync_file(struct pan_kmod_dev *dev,
+                                 const struct kbase_kmod_cqs_wait *waits,
+diff --git a/src/panfrost/vulkan/panvk_physical_device.h b/src/panfrost/vulkan/panvk_physical_device.h
+--- a/src/panfrost/vulkan/panvk_physical_device.h
++++ b/src/panfrost/vulkan/panvk_physical_device.h
+@@ -128,6 +128,12 @@
+    struct vk_sync *sync,
+    struct panvk_kbase_sync_pending_payload *payload);
+ 
++/* For a wait on an imported sync_file (the Android acquire fence): returns 1 if
++ * the fence already signaled, 2 with a duplicate of its fd in *fd if it is still
++ * pending, 0 for anything else (including a failed fence), which must keep the
++ * CPU wait.  The caller closes *fd. */
++int panvk_kbase_sync_get_sync_file(struct vk_sync *sync, int *fd);
++
+ void panvk_kbase_sync_set_pending(
+    struct vk_sync *sync, void *data, panvk_kbase_sync_wait_func wait,
+    panvk_kbase_sync_export_func export_sync_file,
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -986,6 +986,46 @@
+    }
+ }
+ 
++int
++panvk_kbase_sync_get_sync_file(struct vk_sync *sync, int *fd)
++{
++   *fd = -1;
++   if (!sync || sync->type->wait_many != kbase_cpu_sync_wait_many)
++      return 0;
++
++   struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
++   int ret = 0;
++
++   mtx_lock(&ks->mutex);
++   if (ks->state == KBASE_CPU_SYNC_PENDING &&
++       ks->pending_wait == kbase_sync_file_wait_func && ks->pending_data) {
++      struct kbase_sync_file_waiter *waiter = ks->pending_data;
++
++      if (waiter->fd >= 0) {
++         struct pollfd pfd = {
++            .fd = waiter->fd,
++            .events = POLLIN,
++         };
++         int pr = poll(&pfd, 1, 0);
++
++         if (pr > 0) {
++            /* An error/hangup is reported by the CPU wait, not here. */
++            if (!(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
++               ret = 1;
++         } else if (pr == 0) {
++            int dup_fd = fcntl(waiter->fd, F_DUPFD_CLOEXEC, 0);
++            if (dup_fd >= 0) {
++               *fd = dup_fd;
++               ret = 2;
++            }
++         }
++      }
++   }
++   mtx_unlock(&ks->mutex);
++
++   return ret;
++}
++
+ static VkResult
+ kbase_sync_file_export_func(struct vk_device *device, void *data,
+    const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT], int *sync_file);
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -82,6 +82,10 @@
+ #define KBASE_TILER_HEAP_RENEW_WORK 65536
+ 
+-#define KBASE_GPU_WAIT_MAX 3
++#define KBASE_GPU_WAIT_MAX 5
++/* CSF event cells (in the seqno BO) that KCPU queues set when an acquire
++ * sync_file signals. */
++#define KBASE_ACQ_CELL_OFFSET 1024
++#define KBASE_ACQ_CELL_COUNT 16
+ 
+ struct kbase_gpu_wait {
+    uint64_t addr;
+@@ -2854,6 +2858,63 @@
+    return vk_errorf(vk_device,r,"kbase real sync_file export failed: %s",strerror(e));
+ }
+ 
++static uint64_t
++kbase_acq_cell_dev_addr(struct panvk_gpu_queue *queue, uint32_t idx)
++{
++   return queue->kbase_seqnos.dev + KBASE_ACQ_CELL_OFFSET +
++          idx * kbase_seqno_stride();
++}
++
++/* The Android acquire fence is an imported sync_file.  Waiting for it with
++ * poll() blocks the submit thread until the compositor releases the buffer, so
++ * the CPU can neither record nor submit anything meanwhile.  Instead a KCPU
++ * queue waits for the fence and then stores a unique, increasing value in a CSF
++ * event cell, and the GPU queue waits for that cell.  Returns false when this
++ * is not possible; the caller then keeps the CPU wait for the whole submit. */
++static bool
++kbase_collect_acquire_gpu_wait(struct panvk_queue_submit *submit,
++                               struct vk_sync *sync,
++                               struct kbase_gpu_wait waits[KBASE_GPU_WAIT_MAX],
++                               uint32_t *wait_count)
++{
++   static int enabled = -1;
++   if (enabled < 0)
++      enabled = debug_get_bool_option("PANVK_KBASE_GPU_ACQUIRE_WAIT", true);
++   if (!enabled)
++      return false;
++
++   int fd = -1;
++   int kind = panvk_kbase_sync_get_sync_file(sync, &fd);
++   if (kind == 1)
++      return true; /* Already signaled: nothing to wait for. */
++   if (kind != 2)
++      return false;
++
++   if (*wait_count >= KBASE_GPU_WAIT_MAX) {
++      close(fd);
++      return false;
++   }
++
++   /* A cell only ever grows, so a stale wait on a reused cell can never be
++    * released early by a later use of it. */
++   static uint64_t acq_seq;
++   const uint64_t seq = __atomic_add_fetch(&acq_seq, 1, __ATOMIC_RELAXED);
++   const uint64_t cell =
++      kbase_acq_cell_dev_addr(submit->queue, seq % KBASE_ACQ_CELL_COUNT);
++
++   const int ret = kbase_kmod_csf_import_sync_file_to_cqs(
++      submit->dev->kmod.dev, fd, cell, seq);
++   close(fd);
++   if (ret)
++      return false;
++
++   waits[(*wait_count)++] = (struct kbase_gpu_wait) {
++      .addr = cell,
++      .target_minus_one = seq - 1,
++   };
++   return true;
++}
++
+ /* SYNC-A3 test-only collector.
+  *
+  * Only payloads created by panvk_queue_submit_process_signals_kbase() are
+@@ -2889,9 +2950,14 @@
+       if (!panvk_kbase_sync_get_pending_payload(vk_submit->waits[w].sync,
+                                                  &payload) ||
+           payload.wait != kbase_wait_sync_targets ||
+           payload.export_sync_file != kbase_export_sync_targets ||
+-          payload.data == NULL)
+-         return false;
++          payload.data == NULL) {
++         /* Not a queue-internal payload: try the Android acquire fence. */
++         if (!kbase_collect_acquire_gpu_wait(submit, vk_submit->waits[w].sync,
++                                             waits, wait_count))
++            return false;
++         continue;
++      }
+ 
+       struct panvk_gpu_queue *producer = payload.data;
+       for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
