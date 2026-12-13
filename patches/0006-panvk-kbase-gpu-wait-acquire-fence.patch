@@ -11,6 +11,47 @@ Fallback: if the fence is not an imported sync_file, is already signaled,
 the KCPU queue cannot be created, or the wait set is too large, the old
 CPU wait is used unchanged.  PANVK_KBASE_GPU_ACQUIRE_WAIT=false disables it.
 
+diff --git a/include/drm-uapi/mali_kbase_ioctl.h b/include/drm-uapi/mali_kbase_ioctl.h
+--- a/include/drm-uapi/mali_kbase_ioctl.h
++++ b/include/drm-uapi/mali_kbase_ioctl.h
+@@ -517,6 +517,16 @@
+ #define BASEP_CQS_WAIT_OPERATION_LE 0
+ #define BASEP_CQS_WAIT_OPERATION_GT 1
+ #define BASEP_CQS_DATA_TYPE_U32 0
+ #define BASEP_CQS_DATA_TYPE_U64 1
++#define BASEP_CQS_SET_OPERATION_ADD 0
++#define BASEP_CQS_SET_OPERATION_SET 1
+ 
++struct base_cqs_set_operation_info {
++   __u64 addr;
++   __u64 val;
++   __u8 operation;
++   __u8 data_type;
++   __u8 padding[6];
++};
++
+ struct base_fence {
+@@ -543,13 +553,20 @@
+    __u32 nr_objs;
+    __u32 inherit_err_flags;
+ };
+ 
++struct base_kcpu_command_cqs_set_operation_info {
++   __u64 objs;
++   __u32 nr_objs;
++   __u32 padding;
++};
++
+ struct base_kcpu_command {
+    __u8 type;
+    __u8 padding[7];
+    union {
+       struct base_kcpu_command_fence_info fence;
+       struct base_kcpu_command_cqs_wait_operation_info cqs_wait_operation;
++      struct base_kcpu_command_cqs_set_operation_info cqs_set_operation;
+       __u64 padding[2];
+    } info;
+ };
 diff --git a/src/panfrost/lib/kmod/kbase_kmod.h b/src/panfrost/lib/kmod/kbase_kmod.h
 --- a/src/panfrost/lib/kmod/kbase_kmod.h
 +++ b/src/panfrost/lib/kmod/kbase_kmod.h
