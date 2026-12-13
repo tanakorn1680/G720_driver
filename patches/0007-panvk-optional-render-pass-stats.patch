@@ -1,0 +1,174 @@
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+--- a/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_cmd_draw.c
+@@ -6808,14 +6808,170 @@
+    }
+ }
+ 
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "util/format/u_format.h"
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++
++/* Optional render pass statistics, enabled with PANVK_STATS=1 (logcat) or
++ * PANVK_STATS=/path/file.txt (also appended to that file). Disabled by default
++ * and costs one cached branch per render pass when off.
++ */
++enum {
++   PANVK_STAT_PASSES,
++   PANVK_STAT_TINY,
++   PANVK_STAT_FULL,
++   PANVK_STAT_MSAA,
++   PANVK_STAT_CLEARS,
++   PANVK_STAT_COLOR_LOADS,
++   PANVK_STAT_COLOR_STORES,
++   PANVK_STAT_HDR_RTS,
++   PANVK_STAT_LOAD_B,
++   PANVK_STAT_STORE_B,
++   PANVK_STAT_COUNT,
++};
++
++static uint64_t panvk_stats[PANVK_STAT_COUNT];
++static uint64_t panvk_stats_last_ns;
++
++static void
++panvk_stats_target(uint64_t *load_B, uint64_t *store_B, uint64_t *clears,
++                   uint64_t *loads, uint64_t *stores, uint64_t bytes,
++                   const struct pan_fb_load_target *ld,
++                   const struct pan_fb_store_target *st)
++{
++   if (ld->in_bounds_load == PAN_FB_LOAD_IMAGE) {
++      *load_B += bytes;
++      (*loads)++;
++   } else if (ld->in_bounds_load == PAN_FB_LOAD_CLEAR) {
++      (*clears)++;
++   }
++
++   if (st->store) {
++      *store_B += bytes;
++      (*stores)++;
++   }
++}
++
++static void
++panvk_stats_render_end(struct panvk_cmd_buffer *cmdbuf)
++{
++   static int enabled = -1;
++   if (enabled < 0)
++      enabled = getenv("PANVK_STATS") != NULL;
++   if (!enabled)
++      return;
++
++   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
++   const struct pan_fb_load *ld = &cmdbuf->state.gfx.render.fb.load;
++   const struct pan_fb_store *st = &cmdbuf->state.gfx.render.fb.store;
++   const uint64_t w =
++      (uint64_t)fb->render_area_px.max_x + 1 - fb->render_area_px.min_x;
++   const uint64_t h =
++      (uint64_t)fb->render_area_px.max_y + 1 - fb->render_area_px.min_y;
++   const uint64_t area = w * h;
++   const uint64_t fb_area = (uint64_t)fb->width_px * fb->height_px;
++   const uint64_t spp = MAX2(fb->sample_count, 1);
++   uint64_t load_B = 0, store_B = 0, clears = 0, loads = 0, stores = 0;
++   uint64_t hdr = 0;
++
++   for (unsigned i = 0; i < fb->rt_count && i < PAN_MAX_RTS; i++) {
++      const enum pipe_format f = fb->rt_formats[i];
++      if (f == PIPE_FORMAT_NONE)
++         continue;
++
++      const uint64_t bpp = util_format_get_blocksize(f);
++      if (util_format_is_float(f) && bpp >= 8)
++         hdr++;
++
++      panvk_stats_target(&load_B, &store_B, &clears, &loads, &stores,
++                         area * bpp * spp, &ld->rts[i], &st->rts[i]);
++   }
++
++   /* Depth/stencil loads and stores are counted in bytes only. */
++   uint64_t zs_loads = 0, zs_stores = 0;
++   if (fb->z_format != PIPE_FORMAT_NONE) {
++      panvk_stats_target(&load_B, &store_B, &clears, &zs_loads, &zs_stores,
++                         area * util_format_get_blocksize(fb->z_format) * spp,
++                         &ld->z, &st->zs);
++   }
++   if (fb->s_format != PIPE_FORMAT_NONE) {
++      panvk_stats_target(&load_B, &store_B, &clears, &zs_loads, &zs_stores,
++                         area * util_format_get_blocksize(fb->s_format) * spp,
++                         &ld->s, &st->s);
++   }
++
++   p_atomic_add(&panvk_stats[PANVK_STAT_PASSES], 1);
++   if (area < 64 * 64)
++      p_atomic_add(&panvk_stats[PANVK_STAT_TINY], 1);
++   if (area == fb_area)
++      p_atomic_add(&panvk_stats[PANVK_STAT_FULL], 1);
++   if (spp > 1)
++      p_atomic_add(&panvk_stats[PANVK_STAT_MSAA], 1);
++   p_atomic_add(&panvk_stats[PANVK_STAT_CLEARS], clears);
++   p_atomic_add(&panvk_stats[PANVK_STAT_COLOR_LOADS], loads);
++   p_atomic_add(&panvk_stats[PANVK_STAT_COLOR_STORES], stores);
++   p_atomic_add(&panvk_stats[PANVK_STAT_HDR_RTS], hdr);
++   p_atomic_add(&panvk_stats[PANVK_STAT_LOAD_B], load_B);
++   p_atomic_add(&panvk_stats[PANVK_STAT_STORE_B], store_B);
++
++   const uint64_t now = os_time_get_nano();
++   const uint64_t last = p_atomic_read(&panvk_stats_last_ns);
++   if (last == 0) {
++      p_atomic_cmpxchg(&panvk_stats_last_ns, 0, now);
++      return;
++   }
++   if (now - last < 2000000000ull)
++      return;
++   if (p_atomic_cmpxchg(&panvk_stats_last_ns, last, now) != last)
++      return;
++
++   uint64_t s[PANVK_STAT_COUNT];
++   for (unsigned i = 0; i < PANVK_STAT_COUNT; i++)
++      s[i] = p_atomic_xchg(&panvk_stats[i], 0);
++
++   const double secs = (double)(now - last) / 1e9;
++   char line[512];
++   snprintf(line, sizeof(line),
++            "PANVK_STATS %.1fs: passes=%llu (%.0f/s) tiny=%llu full=%llu "
++            "msaa=%llu clears=%llu color_loads=%llu color_stores=%llu "
++            "hdr_rts=%llu load=%.1fMB store=%.1fMB (%.0f MB/s)\n",
++            secs, (unsigned long long)s[PANVK_STAT_PASSES],
++            (double)s[PANVK_STAT_PASSES] / secs,
++            (unsigned long long)s[PANVK_STAT_TINY],
++            (unsigned long long)s[PANVK_STAT_FULL],
++            (unsigned long long)s[PANVK_STAT_MSAA],
++            (unsigned long long)s[PANVK_STAT_CLEARS],
++            (unsigned long long)s[PANVK_STAT_COLOR_LOADS],
++            (unsigned long long)s[PANVK_STAT_COLOR_STORES],
++            (unsigned long long)s[PANVK_STAT_HDR_RTS],
++            (double)s[PANVK_STAT_LOAD_B] / (1024.0 * 1024.0),
++            (double)s[PANVK_STAT_STORE_B] / (1024.0 * 1024.0),
++            (double)(s[PANVK_STAT_LOAD_B] + s[PANVK_STAT_STORE_B]) /
++               (1024.0 * 1024.0) / secs);
++   mesa_logi("%s", line);
++
++   const char *path = getenv("PANVK_STATS");
++   if (path && path[0] == '/') {
++      FILE *fp = fopen(path, "a");
++      if (fp) {
++         fputs(line, fp);
++         fclose(fp);
++      }
++   }
++}
++
+ VKAPI_ATTR void VKAPI_CALL
+ panvk_per_arch(CmdEndRendering)(VkCommandBuffer commandBuffer)
+ {
+    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+    bool suspending = cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT;
+    VkResult result;
+ 
+    if (!suspending) {
++      panvk_stats_render_end(cmdbuf);
+       /* If no draw was performed, we should ensure sample count is valid and that we emit tile size */
+       panvk_per_arch(cmd_select_tile_size)(cmdbuf);
+ 
