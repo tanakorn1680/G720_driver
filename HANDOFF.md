@@ -29,7 +29,7 @@ Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not gu
 - No local Mesa build (no NDK); CI only.
 
 ## Only if performance is reopened
-- 12-13 patch 0006 = diagnostic only: `kbase-stats:` logcat line every 5 s. Waiting for his lines at 1662x768. If `drained`/cpuwait is large, move the acquire wait to a KCPU fence-wait -> CQS signal; if near zero, drop that lead. Remove 0006 afterwards.
+- 12-13 patch 0006 = diagnostic only: `kbase-stats:` line every 5 s to logcat AND appended to `/sdcard/Download/panvk-stats.txt` (commit 09c69dc, build #13 = `anbfd-run-13`; run12 had logcat only). He cannot read logcat (phone only, no PC), so he will send the txt file. If the file is not created, the game process lacks storage access: add a fallback path (app-specific dir from /proc/self/cmdline). Waiting for his lines at 1662x768. If `drained`/cpuwait is large, move the acquire wait to a KCPU fence-wait -> CQS signal; if near zero, drop that lead. Remove 0006 afterwards.
 - 12-13: patch 0005 (CQS waiters no longer queue on `kcpu.lock` behind a sleeping waiter; up to 20 ms stall by code reading, frequency and fps effect unmeasured). Device result 12-13 09:04 (assumed `anbfd-run-11`, 1662x768): avg 41.5 vs run10 38.2, all 5 passes higher (46.6/38.2/37.5/40.9/44.4); one run, not yet repeated. At 924x426 (09:11): 59.3, so 1662x768 is mainly GPU bound.
 - 12-13: user asked for a real speedup. Next step: his GTA V run at the lowest resolution (or DXVK_HUD=gpuload) to tell CPU-bound from GPU-bound, before any porting.
 - zenithblue v12 candidate: kbase incremental rendering (jm-v7-wip 0161 + 0174). Their gains are microbenchmarks; README reports FL fps within noise on v12. wonderkast02 has only docs commits since 2026-09.
