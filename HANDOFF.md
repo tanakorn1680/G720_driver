@@ -29,7 +29,7 @@ Speaks Thai; answer in Thai, short. Do what is asked, smallest change. Do not gu
 - No local Mesa build (no NDK); CI only.
 
 ## Only if performance is reopened
-- 12-13: patch 0005 (CQS waiters no longer queue on `kcpu.lock` behind a sleeping waiter; up to 20 ms stall by code reading, frequency and fps effect unmeasured). Awaiting device test against run10; if bad, delete 0005. User suspects CPU bound; low-resolution test not run yet.
+- 12-13: patch 0005 (CQS waiters no longer queue on `kcpu.lock` behind a sleeping waiter; up to 20 ms stall by code reading, frequency and fps effect unmeasured). Device result 12-13 09:04 (assumed `anbfd-run-11`, 1662x768): avg 41.5 vs run10 38.2, all 5 passes higher (46.6/38.2/37.5/40.9/44.4); one run, not yet repeated. At 924x426 (09:11): 59.3, so 1662x768 is mainly GPU bound.
 - 12-13: user asked for a real speedup. Next step: his GTA V run at the lowest resolution (or DXVK_HUD=gpuload) to tell CPU-bound from GPU-bound, before any porting.
 - zenithblue v12 candidate: kbase incremental rendering (jm-v7-wip 0161 + 0174). Their gains are microbenchmarks; README reports FL fps within noise on v12. wonderkast02 has only docs commits since 2026-09.
 - Unmeasured lead: `panvk_queue_submit_ioctl_kbase()` (`csf/panvk_vX_gpu_queue.c`) CPU-blocks in `vk_sync_wait_many` for non-internal waits such as the Android acquire sync_file. Time it first; change only if significant.
